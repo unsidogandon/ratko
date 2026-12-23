@@ -1,0 +1,8 @@
+/target/
+/.ratko/
+/ratko
+/ratko.next
+*.session
+*.session-*
+.env
+

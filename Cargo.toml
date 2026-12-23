@@ -1,0 +1,47 @@
+[package]
+name = "ratko"
+version = "0.4.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[dependencies]
+getrandom="0.4"
+zip = {version="4", default-features=false, features=["deflate"]}
+wasmi = {version="0.46",default-features=false,features=["std"]}
+ureq = "3"
+image = {version="0.25",default-features=false,features=["jpeg","png","webp"]}
+tempfile="3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+grammers-client = "0.12"
+grammers-session = { version = "0.12", features = ["sqlite-storage"] }
+grammers-mtsender = "0.12"
+rpassword = "7"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal","process","time"] }
+serde_yaml_ng = "0.10"
+rustpython-parser = { version = "0.4", default-features = false, features = ["num-bigint"] }
+sha2 = "0.11.3"
+regex = "1.13.2"
+base64 = "0.23.1"
+ring = "0.17"
+aes = "0.9"
+hmac = "0.13"
+libsql = { version = "0.10", default-features = false, features = ["core"] }
+
+[profile.dev.package.wasmi]
+opt-level = 3
+
+[profile.dev.package.regex]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.release]
+opt-level = 2
+strip = "symbols"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rt_no_inline)', 'cfg(rt_no_events)', 'cfg(rt_no_tl)', 'cfg(rt_no_http)', 'cfg(rt_no_media)', 'cfg(rt_no_pil)', 'cfg(rt_no_regex)', 'cfg(rt_no_files)', 'cfg(rt_no_math)', 'cfg(rt_no_json_dumps)', 'cfg(rt_no_client)', 'cfg(rt_no_db)', 'cfg(rt_no_crypto)', 'cfg(rt_no_sort)', 'cfg(rt_no_urllib)', 'cfg(rt_no_shlex)', 'cfg(rt_no_html)', 'cfg(rt_no_genai)', 'cfg(rt_no_sqlite)', 'cfg(rt_no_ocr)', 'cfg(rt_no_numpy)'] }
+
+
