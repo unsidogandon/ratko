@@ -2654,11 +2654,11 @@ impl Rt {
 
     pub fn get_string(&self, key: &str) -> Val {
         if self.lang == "ru" {
-            if let Some((_, v)) = self.strings_ru.iter().find(|(k, _)| k == key) {
+            if let Some((_, v)) = self.strings_ru.iter().rev().find(|(k, _)| k == key) {
                 return Val::Str(v.clone());
             }
         }
-        if let Some((_, v)) = self.strings.iter().find(|(k, _)| k == key) {
+        if let Some((_, v)) = self.strings.iter().rev().find(|(k, _)| k == key) {
             return Val::Str(v.clone());
         }
         Val::Str(key.to_owned())

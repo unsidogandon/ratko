@@ -2170,29 +2170,59 @@ fn analyze_module_class<'a>(
     let mut watchers = Vec::<WatcherEntry>::new();
     let mut loops = Vec::<LoopEntry>::new();
 
+    let mut strings_updates: Vec<&'a E> = Vec::new();
+    let mut strings_ru_updates: Vec<&'a E> = Vec::new();
+    let mut strings_item_updates: Vec<(String, &'a E, bool)> = Vec::new();
+
     // Sub-pass A: extract `strings` first so `strings_ru = strings` works regardless of order.
     for stmt in &c.body {
-        if let S::Assign(a) = stmt
-            && a.targets.len() == 1
-            && let Some(name) = ident(&a.targets[0])
-        {
-            match name {
-                "strings" => {
-                    extract_strings_expr(
-                        &a.value,
-                        const_strs,
-                        &strings_map.clone(),
-                        &mut strings_static,
-                        &mut strings_dynamic,
-                    );
-                    for (k, v) in &strings_static {
-                        strings_map.insert(k.clone(), v.clone());
+        match stmt {
+            S::Assign(a) if a.targets.len() == 1 => {
+                if let Some(name) = ident(&a.targets[0]) {
+                    match name {
+                        "strings" => {
+                            extract_strings_expr(
+                                &a.value,
+                                const_strs,
+                                &strings_map.clone(),
+                                &mut strings_static,
+                                &mut strings_dynamic,
+                            );
+                            for (k, v) in &strings_static {
+                                strings_map.insert(k.clone(), v.clone());
+                            }
+                        }
+                        "strings_ru" => strings_ru_expr = Some(&a.value),
+                        "strings_en" => strings_en_expr = Some(&a.value),
+                        _ => {}
+                    }
+                } else if let E::Subscript(sub) = &a.targets[0]
+                    && let Some(target_name) = ident(&sub.value)
+                    && matches!(target_name, "strings" | "strings_ru")
+                    && let Some(k) = eval_const_str(&sub.slice, const_strs)
+                {
+                    strings_item_updates.push((k, &a.value, target_name == "strings_ru"));
+                }
+            }
+            S::Expr(e) => {
+                if let E::Call(call) = e.value.as_ref()
+                    && let E::Attribute(attr) = call.func.as_ref()
+                    && attr.attr.as_str() == "update"
+                    && let Some(arg0) = call.args.first()
+                {
+                    match ident(&attr.value) {
+                        Some("strings") => strings_updates.push(arg0),
+                        Some("strings_ru") => strings_ru_updates.push(arg0),
+                        _ => {}
                     }
                 }
-                "strings_ru" => strings_ru_expr = Some(&a.value),
-                "strings_en" => strings_en_expr = Some(&a.value),
-                _ => {}
             }
+            S::AugAssign(a) if a.op == ast::Operator::BitOr => match ident(&a.target) {
+                Some("strings") => strings_updates.push(&a.value),
+                Some("strings_ru") => strings_ru_updates.push(&a.value),
+                _ => {}
+            },
+            _ => {}
         }
     }
     if strings_static.is_empty()
@@ -2209,6 +2239,18 @@ fn analyze_module_class<'a>(
             strings_map.insert(k.clone(), v.clone());
         }
     }
+    for upd in strings_updates {
+        extract_strings_expr(
+            upd,
+            const_strs,
+            &strings_map.clone(),
+            &mut strings_static,
+            &mut strings_dynamic,
+        );
+        for (k, v) in &strings_static {
+            strings_map.insert(k.clone(), v.clone());
+        }
+    }
     if let Some(ru) = strings_ru_expr {
         extract_strings_expr(
             ru,
@@ -2217,6 +2259,29 @@ fn analyze_module_class<'a>(
             &mut strings_ru_static,
             &mut strings_ru_dynamic,
         );
+    }
+    for upd in strings_ru_updates {
+        extract_strings_expr(
+            upd,
+            const_strs,
+            &strings_map,
+            &mut strings_ru_static,
+            &mut strings_ru_dynamic,
+        );
+    }
+    for (k, expr, is_ru) in strings_item_updates {
+        if let Some(v) = eval_const_str(expr, const_strs) {
+            if is_ru {
+                strings_ru_static.push((k, v));
+            } else {
+                strings_map.insert(k.clone(), v.clone());
+                strings_static.push((k, v));
+            }
+        } else if is_ru {
+            strings_ru_dynamic.push((k, expr));
+        } else {
+            strings_dynamic.push((k, expr));
+        }
     }
 
     // Sub-pass B: class attrs, __init__ config extraction, methods, commands, watchers.
