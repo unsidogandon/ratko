@@ -452,6 +452,34 @@ class ExtrasDemo(loader.Module):
 
     #[tokio::test]
     #[ignore = "requires rustc with wasm32-unknown-unknown"]
+    async fn locale_mutations_roundtrip() {
+        let src = r#"
+from .. import loader, utils
+class Labels(loader.Module):
+    strings: dict = dict(name="Labels", old="discard")
+    strings = {"name":"Labels", "fallback":"base"}
+    strings_ru = strings.copy()
+    strings_ru["title"] = "first"
+    strings_ru.update(title="second", status=str(42))
+    strings_ru |= {"status":"готово"}
+    strings_ru.update(**{"more":"ещё"})
+    strings_ru = {**strings_ru, **{"a":"A"}} | {"b":"B"}
+    async def labelscmd(self, message):
+        await utils.answer(message, "|".join([self.strings(k) for k in ["title","status","more","a","b","fallback","old"]]))
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        write_module(dir.path(), &generate(src).unwrap()).unwrap();
+        let (bytes, _) = compile(dir.path()).await.unwrap();
+        let mut plugins = crate::plugins::Plugins::open(&dir.path().join("installed")).unwrap();
+        let id = plugins.install(&bytes, &Dict::new()).unwrap();
+        assert_eq!(
+            plugins.items[&id].call("labels", "", &Dict::new()).unwrap(),
+            "second|готово|ещё|A|B|base|old"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rustc with wasm32-unknown-unknown"]
     async fn stdlib_ext_roundtrip() {
         let src = r#"
 import time

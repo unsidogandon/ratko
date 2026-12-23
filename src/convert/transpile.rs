@@ -2151,13 +2151,6 @@ fn analyze_module_class<'a>(
     imports: &BTreeMap<String, String>,
     const_strs: &BTreeMap<String, String>,
 ) -> Result<ModuleClassInfo<'a>, String> {
-    let mut strings_static = Vec::<(String, String)>::new();
-    let mut strings_ru_static = Vec::<(String, String)>::new();
-    let mut strings_dynamic = Vec::<(String, &'a E)>::new();
-    let mut strings_ru_dynamic = Vec::<(String, &'a E)>::new();
-    let mut strings_map = BTreeMap::<String, String>::new();
-    let mut strings_ru_expr: Option<&'a E> = None;
-    let mut strings_en_expr: Option<&'a E> = None;
     let mut class_attrs = Vec::<(String, &'a E)>::new();
     let mut config_values = Vec::<ConfigEntry<'a>>::new();
     let mut methods = Vec::<ModMethod<'a>>::new();
@@ -2170,120 +2163,52 @@ fn analyze_module_class<'a>(
     let mut watchers = Vec::<WatcherEntry>::new();
     let mut loops = Vec::<LoopEntry>::new();
 
-    let mut strings_updates: Vec<&'a E> = Vec::new();
-    let mut strings_ru_updates: Vec<&'a E> = Vec::new();
-    let mut strings_item_updates: Vec<(String, &'a E, bool)> = Vec::new();
-
-    // Sub-pass A: extract `strings` first so `strings_ru = strings` works regardless of order.
+    // Apply mutations in source order before separating literals from runtime expressions.
+    let mut tables = BTreeMap::<String, Labels>::new();
     for stmt in &c.body {
-        match stmt {
-            S::Assign(a) if a.targets.len() == 1 => {
-                if let Some(name) = ident(&a.targets[0]) {
-                    match name {
-                        "strings" => {
-                            extract_strings_expr(
-                                &a.value,
-                                const_strs,
-                                &strings_map.clone(),
-                                &mut strings_static,
-                                &mut strings_dynamic,
-                            );
-                            for (k, v) in &strings_static {
-                                strings_map.insert(k.clone(), v.clone());
-                            }
-                        }
-                        "strings_ru" => strings_ru_expr = Some(&a.value),
-                        "strings_en" => strings_en_expr = Some(&a.value),
-                        _ => {}
-                    }
-                } else if let E::Subscript(sub) = &a.targets[0]
-                    && let Some(target_name) = ident(&sub.value)
-                    && matches!(target_name, "strings" | "strings_ru")
-                    && let Some(k) = eval_const_str(&sub.slice, const_strs)
-                {
-                    strings_item_updates.push((k, &a.value, target_name == "strings_ru"));
-                }
+        let (target, value, merge) = match stmt {
+            S::Assign(a) if a.targets.len() == 1 => (&a.targets[0], &*a.value, false),
+            S::AnnAssign(a) if a.value.is_some() => {
+                (&*a.target, a.value.as_deref().unwrap(), false)
             }
+            S::AugAssign(a) if a.op == ast::Operator::BitOr => (&*a.target, &*a.value, true),
             S::Expr(e) => {
-                if let E::Call(call) = e.value.as_ref()
-                    && let E::Attribute(attr) = call.func.as_ref()
+                if let E::Call(call) = &*e.value
+                    && let E::Attribute(attr) = &*call.func
                     && attr.attr.as_str() == "update"
-                    && let Some(arg0) = call.args.first()
+                    && let Some(name) = ident(&attr.value)
+                    && tables.contains_key(name)
                 {
-                    match ident(&attr.value) {
-                        Some("strings") => strings_updates.push(arg0),
-                        Some("strings_ru") => strings_ru_updates.push(arg0),
-                        _ => {}
-                    }
+                    let mut changes = Labels::new();
+                    collect_label_args(call, const_strs, &tables, &mut changes);
+                    tables.get_mut(name).unwrap().extend(changes);
                 }
+                continue;
             }
-            S::AugAssign(a) if a.op == ast::Operator::BitOr => match ident(&a.target) {
-                Some("strings") => strings_updates.push(&a.value),
-                Some("strings_ru") => strings_ru_updates.push(&a.value),
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    if strings_static.is_empty()
-        && let Some(en) = strings_en_expr
-    {
-        extract_strings_expr(
-            en,
-            const_strs,
-            &BTreeMap::new(),
-            &mut strings_static,
-            &mut strings_dynamic,
-        );
-        for (k, v) in &strings_static {
-            strings_map.insert(k.clone(), v.clone());
-        }
-    }
-    for upd in strings_updates {
-        extract_strings_expr(
-            upd,
-            const_strs,
-            &strings_map.clone(),
-            &mut strings_static,
-            &mut strings_dynamic,
-        );
-        for (k, v) in &strings_static {
-            strings_map.insert(k.clone(), v.clone());
-        }
-    }
-    if let Some(ru) = strings_ru_expr {
-        extract_strings_expr(
-            ru,
-            const_strs,
-            &strings_map,
-            &mut strings_ru_static,
-            &mut strings_ru_dynamic,
-        );
-    }
-    for upd in strings_ru_updates {
-        extract_strings_expr(
-            upd,
-            const_strs,
-            &strings_map,
-            &mut strings_ru_static,
-            &mut strings_ru_dynamic,
-        );
-    }
-    for (k, expr, is_ru) in strings_item_updates {
-        if let Some(v) = eval_const_str(expr, const_strs) {
-            if is_ru {
-                strings_ru_static.push((k, v));
+            _ => continue,
+        };
+        if let E::Subscript(sub) = target
+            && let Some(table) = ident(&sub.value).and_then(|n| tables.get_mut(n))
+            && let Some(key) = eval_const_str(&sub.slice, const_strs)
+        {
+            table.insert(key, value);
+        } else if let Some(name) = ident(target)
+            && (name == "strings" || name.starts_with("strings_") || matches!(value, E::Dict(_)))
+        {
+            let mut changes = Labels::new();
+            collect_labels(value, const_strs, &tables, &mut changes);
+            if merge {
+                tables.entry(name.to_owned()).or_default().extend(changes);
             } else {
-                strings_map.insert(k.clone(), v.clone());
-                strings_static.push((k, v));
+                tables.insert(name.to_owned(), changes);
             }
-        } else if is_ru {
-            strings_ru_dynamic.push((k, expr));
-        } else {
-            strings_dynamic.push((k, expr));
         }
     }
-
+    let mut base = tables.remove("strings_en").unwrap_or_default();
+    base.extend(tables.remove("strings").unwrap_or_default());
+    let (strings_static, strings_dynamic) = split_labels(base, const_strs);
+    let (strings_ru_static, strings_ru_dynamic) =
+        split_labels(tables.remove("strings_ru").unwrap_or_default(), const_strs);
     // Sub-pass B: class attrs, __init__ config extraction, methods, commands, watchers.
     for stmt in &c.body {
         if doc_str(stmt).is_some() || matches!(stmt, S::Pass(_)) {
@@ -2381,9 +2306,10 @@ fn analyze_module_class<'a>(
         })
     };
 
-    let raw_name = strings_map
-        .get("name")
-        .cloned()
+    let raw_name = strings_static
+        .iter()
+        .find(|(k, _)| k == "name")
+        .map(|(_, v)| v.clone())
         .or_else(|| {
             strings_ru_static
                 .iter()
@@ -2420,38 +2346,81 @@ fn analyze_module_class<'a>(
     })
 }
 
-fn extract_strings_expr<'a>(
+type Labels<'a> = BTreeMap<String, &'a E>;
+
+fn collect_label_args<'a>(
+    call: &'a ast::ExprCall,
+    constants: &BTreeMap<String, String>,
+    tables: &BTreeMap<String, Labels<'a>>,
+    out: &mut Labels<'a>,
+) {
+    for arg in &call.args {
+        collect_labels(arg, constants, tables, out);
+    }
+    for kw in &call.keywords {
+        if let Some(key) = &kw.arg {
+            out.insert(key.to_string(), &kw.value);
+        } else {
+            collect_labels(&kw.value, constants, tables, out);
+        }
+    }
+}
+
+fn collect_labels<'a>(
     expr: &'a E,
-    const_strs: &BTreeMap<String, String>,
-    base_strings: &BTreeMap<String, String>,
-    out_static: &mut Vec<(String, String)>,
-    out_dynamic: &mut Vec<(String, &'a E)>,
+    constants: &BTreeMap<String, String>,
+    tables: &BTreeMap<String, Labels<'a>>,
+    out: &mut Labels<'a>,
 ) {
     match expr {
-        E::Name(n) if n.id.as_str() == "strings" => {
-            for (k, v) in base_strings {
-                out_static.push((k.clone(), v.clone()));
+        E::Name(n) => {
+            if let Some(table) = tables.get(n.id.as_str()) {
+                out.extend(table.clone());
             }
         }
         E::Dict(d) => {
-            for (k_opt, v) in d.keys.iter().zip(&d.values) {
-                if let Some(ke) = k_opt {
-                    if let Some(ks) = eval_const_str(ke, const_strs) {
-                        if let Some(vs) = eval_const_str(v, const_strs) {
-                            out_static.push((ks, vs));
-                        } else {
-                            out_dynamic.push((ks, v));
-                        }
+            for (key, value) in d.keys.iter().zip(&d.values) {
+                if let Some(key) = key {
+                    if let Some(k) = eval_const_str(key, constants) {
+                        out.insert(k, value);
                     }
-                } else if ident(v) == Some("strings") {
-                    for (bk, bv) in base_strings {
-                        out_static.push((bk.clone(), bv.clone()));
-                    }
+                } else {
+                    collect_labels(value, constants, tables, out);
                 }
+            }
+        }
+        E::BinOp(b) if b.op == ast::Operator::BitOr => {
+            collect_labels(&b.left, constants, tables, out);
+            collect_labels(&b.right, constants, tables, out);
+        }
+        E::Call(call) if ident(&call.func) == Some("dict") => {
+            collect_label_args(call, constants, tables, out)
+        }
+        E::Call(call) => {
+            if let E::Attribute(a) = &*call.func
+                && a.attr.as_str() == "copy"
+            {
+                collect_labels(&a.value, constants, tables, out);
             }
         }
         _ => {}
     }
+}
+
+fn split_labels<'a>(
+    labels: Labels<'a>,
+    constants: &BTreeMap<String, String>,
+) -> (Vec<(String, String)>, Vec<(String, &'a E)>) {
+    let mut literals = Vec::new();
+    let mut dynamic = Vec::new();
+    for (key, value) in labels {
+        if let Some(text) = eval_const_str(value, constants) {
+            literals.push((key, text));
+        } else {
+            dynamic.push((key, value));
+        }
+    }
+    (literals, dynamic)
 }
 
 #[allow(clippy::too_many_arguments)]
