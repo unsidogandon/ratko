@@ -21,6 +21,8 @@ const MAX_DEPTH: usize = 5;
 const MOD_OBJ_CLASS: &str = "__PyModObj";
 
 const IGNORED_ROOTS: &[&str] = &[
+    "aiosqlite",
+    "cloudscraper",
     "cachetools",
     "loader",
     "utils",
@@ -76,12 +78,185 @@ const IGNORED_ROOTS: &[&str] = &[
     "aiohttp_proxy",
 ];
 
-pub(super) fn resolve_suite(suite: Vec<S>, pylibs_dir: &Path) -> Vec<S> {
+pub(super) fn library_name(url: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let path = url.strip_prefix("https://raw.githubusercontent.com/")?;
+    if !path.ends_with(".py")
+        || path.split('/').count() < 4
+        || path.split('/').any(|s| {
+            s.is_empty()
+                || matches!(s, "." | "..")
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+    {
+        return None;
+    }
+    let key: String = Sha256::digest(url.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Some(format!("ratkolib_{key}"))
+}
+
+// Only literal, direct assignments. No execution of dependency discovery code.
+fn visit_library_calls(body: &mut [S], visit: &mut impl FnMut(&str, &mut ast::ExprCall)) {
+    for stmt in body {
+        let expr = match stmt {
+            S::ClassDef(c) => {
+                visit_library_calls(&mut c.body, visit);
+                continue;
+            }
+            S::FunctionDef(f) => {
+                visit_library_calls(&mut f.body, visit);
+                continue;
+            }
+            S::AsyncFunctionDef(f) => {
+                visit_library_calls(&mut f.body, visit);
+                continue;
+            }
+            S::If(i) => {
+                visit_library_calls(&mut i.body, visit);
+                visit_library_calls(&mut i.orelse, visit);
+                continue;
+            }
+            S::Try(t) => {
+                visit_library_calls(&mut t.body, visit);
+                visit_library_calls(&mut t.orelse, visit);
+                continue;
+            }
+            S::Assign(a) => &mut *a.value,
+            S::AnnAssign(a) => {
+                let Some(v) = a.value.as_deref_mut() else {
+                    continue;
+                };
+                v
+            }
+            _ => continue,
+        };
+        let E::Call(call) = (match expr {
+            E::Await(a) => &mut *a.value,
+            _ => expr,
+        }) else {
+            continue;
+        };
+        if let E::Attribute(a) = &*call.func
+            && a.attr.as_str() == "import_lib"
+            && matches!(&*a.value,E::Name(n) if n.id.as_str()=="self")
+            && let [E::Constant(c)] = call.args.as_slice()
+            && let ast::Constant::Str(url) = &c.value
+            && call.keywords.iter().all(|kw| {
+                kw.arg.as_deref() == Some("suspend_on_error") && matches!(kw.value, E::Constant(_))
+            })
+        {
+            visit(&url.clone(), call);
+        }
+    }
+}
+
+pub(super) fn prepare_libraries(src: &str, root: &Path) -> Result<(), String> {
+    let Ok(mut suite) = ast::Suite::parse(src.trim_start_matches('\u{feff}'), "input.py") else {
+        return Ok(());
+    };
+    let mut urls = BTreeMap::new();
+    visit_library_calls(&mut suite, &mut |url, _| {
+        if let Some(name) = library_name(url) {
+            urls.insert(name, url.to_owned());
+        }
+    });
+    if urls.len() > 4 {
+        return Err("Слишком много внешних библиотек (максимум 4)".into());
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(std::time::Duration::from_secs(12)))
+        .build()
+        .into();
+    for (name, url) in urls {
+        let target = root.join(format!("{name}.py"));
+        if target.is_file() {
+            continue;
+        }
+        let mut response = agent
+            .get(&url)
+            .call()
+            .map_err(|e| format!("import_lib: {url}: {e}"))?;
+        let data = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_TOTAL_BYTES as u64)
+            .read_to_vec()
+            .map_err(|e| e.to_string())?;
+        let text = std::str::from_utf8(&data).map_err(|e| e.to_string())?;
+        let body = ast::Suite::parse(text.trim_start_matches('\u{feff}'), "library.py")
+            .map_err(|e| e.to_string())?;
+        library_class(&body).ok_or("import_lib: нужен один класс loader.Library")?;
+        fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        let tmp = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
+        fs::write(tmp.path(), data).map_err(|e| e.to_string())?;
+        tmp.persist(target).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn library_class(body: &[S]) -> Option<&ast::StmtClassDef> {
+    let mut candidates = body.iter().filter_map(|s| match s {
+        S::ClassDef(c)
+            if c.bases.iter().any(|b| {
+                matches!(b,E::Attribute(a) if a.attr.as_str()=="Library")
+                    || matches!(b,E::Name(n) if n.id.as_str()=="Library")
+            }) =>
+        {
+            Some(c)
+        }
+        _ => None,
+    });
+    let c = candidates.next()?;
+    candidates.next().is_none().then_some(c)
+}
+
+pub(super) fn resolve_suite(mut suite: Vec<S>, pylibs_dir: &Path) -> Vec<S> {
     if !pylibs_dir.is_dir() {
         return suite;
     }
 
     let mut loader = Loader::new(pylibs_dir);
+    let mut factories = BTreeMap::new();
+    visit_library_calls(&mut suite, &mut |url, call| {
+        let Some(name) = library_name(url) else {
+            return;
+        };
+        let Some(idx) = loader.load_module(&[&name], 1) else {
+            return;
+        };
+        let Some(class) = library_class(&loader.modules[idx].body) else {
+            return;
+        };
+        let ctor = mangle(idx, class.name.as_str());
+        let init = class.body.iter().any(|s| match s {
+            S::FunctionDef(f) => f.name.as_str() == "init",
+            S::AsyncFunctionDef(f) => f.name.as_str() == "init",
+            _ => false,
+        });
+        let factory = format!("__ratko_library_{idx}");
+        let setup = if init {
+            "    await instance.init()\n"
+        } else {
+            ""
+        };
+        let code = format!(
+            "async def {factory}(owner):\n    instance = {ctor}()\n    instance.client = owner.client\n    instance._client = owner.client\n    instance.db = owner.db\n    instance._db = owner.db\n    instance.inline = owner.inline\n{setup}    return instance\n"
+        );
+        let Ok(stmts) = ast::Suite::parse(&code, "factory.py") else {
+            return;
+        };
+        factories.insert(idx, stmts);
+        call.func = Box::new(make_name(factory, ast::ExprContext::Load));
+        call.args = vec![make_name("self", ast::ExprContext::Load)];
+        call.keywords.clear();
+    });
     loader.scan_stmts(&suite, None, 1);
     if loader.modules.is_empty() {
         return suite;
@@ -167,6 +342,7 @@ pub(super) fn resolve_suite(suite: Vec<S>, pylibs_dir: &Path) -> Vec<S> {
         }
     }
 
+    out.extend(factories.into_values().flatten());
     out.extend(rewrite_user_stmts(suite, &view));
     out
 }

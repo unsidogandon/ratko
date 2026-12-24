@@ -4993,7 +4993,9 @@ impl Rt {
         let id = recv.get_attr("_id")?;
         let rf = recv.dict_get("row_factory").cloned().unwrap_or(Val::None);
         match name {
-            "__enter__" => Ok(recv.clone()),
+            "__enter__" | "__aenter__" => Ok(recv.clone()),
+            "__aexit__" => self.call_sqlite_conn_method(recv, "close", vec![], vec![]),
+            "execute_fetchall" => self.sqlite_run_execute(id, rf, pos)?.get_attr("rows"),
             "__exit__" => {
                 let _ = self.rpc(Val::dict(vec![
                     (Val::Str("op".into()), Val::Str("sqlite".into())),
@@ -5098,6 +5100,8 @@ impl Rt {
         let id = recv.get_attr("_id")?;
         let rf = recv.dict_get("row_factory").cloned().unwrap_or(Val::None);
         match name {
+            "__aenter__" => Ok(recv.clone()),
+            "__aexit__" => Ok(Val::None),
             "execute" => {
                 let cur = self.sqlite_run_execute(id, rf, pos)?;
                 for k in ["rows", "pos", "description", "rowcount", "lastrowid"] {
@@ -7166,7 +7170,7 @@ impl Rt {
                 Ok(Val::obj("NoEncryption", vec![]))
             }
             #[cfg(not(rt_no_sqlite))]
-            "sqlite3.connect" => {
+            "sqlite3.connect" | "aiosqlite.connect" => {
                 let path = pos
                     .first()
                     .or_else(|| kw_get(&kw, "database"))
@@ -7793,7 +7797,17 @@ impl Rt {
                 ))
             }
             #[cfg(not(rt_no_http))]
-            "aiohttp.ClientSession" | "httpx.Client" | "httpx.AsyncClient" | "requests.Session" => {
+            "aiohttp.ClientSession"
+            | "httpx.Client"
+            | "httpx.AsyncClient"
+            | "requests.Session"
+            | "cloudscraper.create_scraper" => {
+                if name == "cloudscraper.create_scraper" && (!kw.is_empty() || !pos.is_empty()) {
+                    return Err(PyErr::new(
+                        "NotImplementedError",
+                        "only standard HTTP session supported",
+                    ));
+                }
                 if kw_get(&kw, "connector")
                     .and_then(|v| v.dict_get("closed"))
                     .is_some_and(Val::truthy)

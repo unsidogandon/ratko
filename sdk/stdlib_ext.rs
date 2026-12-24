@@ -936,7 +936,27 @@ fn call_stdlib_ext(
             let idx = ext_rand_below(rt, FACES.len() as u64) as usize;
             Ok(Val::Str(FACES[idx].to_owned()))
         })()),
-        "contextvars.Context" | "contextvars.copy_context" => Some(Ok(Val::obj("Context",vec![]))),
+        "contextvars.Context" | "contextvars.copy_context" => Some(Ok(Val::obj("Context", vec![]))),
+        "aiogram.types.InputTextMessageContent" | "aiogram.types.InlineQueryResultArticle" => {
+            let keys: &[&str] = if name.ends_with("InputTextMessageContent") {
+                &["message_text", "parse_mode"]
+            } else {
+                &["id", "title", "input_message_content"]
+            };
+            let mut fields = keys
+                .iter()
+                .zip(pos)
+                .map(|(k, v)| (k.to_string(), v))
+                .collect::<Vec<_>>();
+            fields.extend(kw);
+            if name.ends_with("InlineQueryResultArticle") {
+                fields.push(("type".into(), Val::Str("article".into())));
+            }
+            Some(Ok(Val::Obj(
+                name.rsplit('.').next().unwrap().into(),
+                fields,
+            )))
+        }
         "utils.rand" | "inline.rand" | "inline.utils.rand" => Some((|| {
             let size = pos
                 .first()
@@ -1076,7 +1096,8 @@ fn call_stdlib_or_builtin(
     pos: Vec<Val>,
     kw: Vec<(String, Val)>,
 ) -> PyRes<Val> {
-    call_stdlib_ext(rt, name, pos, kw).unwrap_or_else(|| Err(PyErr::new("NameError", name.to_owned())))
+    call_stdlib_ext(rt, name, pos, kw)
+        .unwrap_or_else(|| Err(PyErr::new("NameError", name.to_owned())))
 }
 
 fn call_stdlib_or_method(

@@ -244,6 +244,7 @@ pub(super) fn unused_features(code: &str) -> Vec<&'static str> {
         off.push("rt_no_tl");
     }
     let has_http = code.contains("aiohttp.")
+        || code.contains("cloudscraper.")
         || code.contains("aiohttp_socks.")
         || code.contains("aiohttp_proxy.")
         || code.contains("requests.")
@@ -328,7 +329,7 @@ pub(super) fn unused_features(code: &str) -> Vec<&'static str> {
     if !code.contains("google.") && !code.contains("genai.") {
         off.push("rt_no_genai");
     }
-    if !code.contains("sqlite3.") {
+    if !code.contains("sqlite3.") && !code.contains("aiosqlite.") {
         off.push("rt_no_sqlite");
     }
     if !code.contains("pytesseract.") {
@@ -659,6 +660,7 @@ pub fn transpile_with(
         newlines: effective_src.match_indices('\n').map(|(i, _)| i).collect(),
         module_name: display_name.clone(),
         module_class_name: mod_cls.name.as_str().to_owned(),
+        config_constants: const_strs.clone(),
         imports: top_imports,
         top_globals,
         top_fns,
@@ -1929,6 +1931,23 @@ struct WatcherEntry {
     contains: Option<String>,
 }
 
+fn uses_self_default(expr: &E) -> bool {
+    match expr {
+        E::Name(n) => n.id.as_str() == "self",
+        E::Attribute(a) => uses_self_default(&a.value),
+        E::Call(c) => {
+            uses_self_default(&c.func)
+                || c.args.iter().any(uses_self_default)
+                || c.keywords.iter().any(|k| uses_self_default(&k.value))
+        }
+        E::Subscript(s) => uses_self_default(&s.value) || uses_self_default(&s.slice),
+        E::BinOp(b) => uses_self_default(&b.left) || uses_self_default(&b.right),
+        E::List(l) => l.elts.iter().any(uses_self_default),
+        E::Dict(d) => d.values.iter().any(uses_self_default),
+        _ => false,
+    }
+}
+
 struct ConfigEntry<'a> {
     key: String,
     default_expr: &'a E,
@@ -2889,6 +2908,7 @@ struct TranspileCtx<'a> {
     newlines: Vec<usize>,
     module_name: String,
     module_class_name: String,
+    config_constants: BTreeMap<String, String>,
     imports: BTreeMap<String, String>,
     top_globals: BTreeSet<String>,
     top_fns: BTreeSet<String>,
@@ -3035,6 +3055,7 @@ struct FnEmitter<'a, 'b> {
     outer_captures: BTreeSet<String>,
     nested_defs: BTreeMap<String, NestedDefInfo>,
     is_top_init: bool,
+    class_bindings: BTreeSet<String>,
     trace_lines: bool,
     skip_module_config: bool,
     gen_mode: GenMode,
@@ -3058,6 +3079,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             outer_captures: BTreeSet::new(),
             nested_defs: BTreeMap::new(),
             is_top_init: false,
+            class_bindings: BTreeSet::new(),
             trace_lines: false,
             skip_module_config: false,
             gen_mode: GenMode::None,
@@ -3443,19 +3465,30 @@ fn emit_py_main(
         ));
     }
 
-    if !info.strings_dynamic.is_empty() || !info.strings_ru_dynamic.is_empty() {
+    // A class expression may refer to an earlier class attribute, including
+    // string templates assembled from class-local dictionaries.
+    {
         let mut em = FnEmitter::new(ctx, SelfMode::Module);
-        for (k, expr) in &info.strings_dynamic {
-            let code = em.emit_expr(expr, 0)?;
-            body.push_str(&format!(
-                "    {{ let __v = {code}; rt.strings.push(({k:?}.to_owned(), __v.to_str())); }}\n"
-            ));
+        em.is_top_init = true;
+        let mut bindings = Vec::new();
+        for (target, fields) in [
+            ("", &info.class_attrs),
+            ("strings", &info.strings_dynamic),
+            ("strings_ru", &info.strings_ru_dynamic),
+        ] {
+            bindings.extend(fields.iter().map(|(k, e)| (target, k, *e)));
         }
-        for (k, expr) in &info.strings_ru_dynamic {
+        bindings.sort_by_key(|(_, _, e)| e.start());
+        for (target, k, expr) in bindings {
             let code = em.emit_expr(expr, 0)?;
-            body.push_str(&format!(
-                "    {{ let __v = {code}; rt.strings_ru.push(({k:?}.to_owned(), __v.to_str())); }}\n"
-            ));
+            if target.is_empty() {
+                body.push_str(&format!(
+                    "    {{ let __v = {code}; rt.set_self({k:?}, __v); }}\n"
+                ));
+                em.class_bindings.insert(k.clone());
+            } else {
+                body.push_str(&format!("    {{ let __v = {code}; rt.{target}.push(({k:?}.to_owned(), __v.to_str())); }}\n"));
+            }
         }
     }
 
@@ -3463,6 +3496,9 @@ fn emit_py_main(
     if !info.config_values.is_empty() {
         let mut em = FnEmitter::new(ctx, SelfMode::Module);
         for cfg in &info.config_values {
+            if uses_self_default(cfg.default_expr) {
+                continue;
+            }
             let val_rs = em.emit_expr(cfg.default_expr, 0)?;
             body.push_str(&format!(
                 "    {{ let __cv = {val_rs}; rt.config_defaults.push(({:?}.to_owned(), __cv)); }}\n",
@@ -3476,17 +3512,6 @@ fn emit_py_main(
         "    rt.set_self(\"name\", Val::Str({:?}.to_owned()));\n",
         ctx.module_name
     ));
-
-    // Populate class-level attributes on self
-    if !info.class_attrs.is_empty() {
-        let mut em = FnEmitter::new(ctx, SelfMode::Module);
-        for (k, expr) in &info.class_attrs {
-            let val_rs = em.emit_expr(expr, 0)?;
-            body.push_str(&format!(
-                "    {{ let __av = {val_rs}; rt.set_self({k:?}, __av); }}\n"
-            ));
-        }
-    }
 
     // Register @loader.loop handles on self so self.<loop>.start()/stop()/status work
     for lp in &info.loops {
@@ -4855,17 +4880,36 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         if is_type_checking_if(stmt) {
             return Ok(String::new());
         }
-        if self.skip_module_config && is_module_config_assign(stmt, &self.imports).is_some() {
+        if self.skip_module_config
+            && let Some(call) = is_module_config_assign(stmt, &self.imports)
+        {
+            let mut entries = Vec::new();
+            let mut setup = String::new();
+            extract_config_args(
+                call,
+                &self.imports,
+                &self.ctx.config_constants,
+                &mut entries,
+            );
+            for cfg in entries {
+                if uses_self_default(cfg.default_expr) {
+                    let value = self.emit_expr(cfg.default_expr, depth + 1)?;
+                    setup.push_str(&format!(
+                        "    {{ let v={value}; rt.config_defaults.push(({:?}.to_owned(),v)); }}\n",
+                        cfg.key
+                    ));
+                }
+            }
             if let S::Assign(a) = stmt
                 && let E::Attribute(attr) = &a.targets[0]
                 && attr.attr.as_str() != "config"
             {
-                return Ok(format!(
+                setup.push_str(&format!(
                     "    rt.set_self({:?}, rt.get_self(\"config\"));\n",
                     attr.attr.as_str()
                 ));
             }
-            return Ok(String::new());
+            return Ok(setup);
         }
         match stmt {
             S::Pass(_) | S::Global(_) | S::Nonlocal(_) | S::TypeAlias(_) => Ok(String::new()),
@@ -6074,7 +6118,7 @@ fn stdlib_constant_expr(path: &str) -> Option<String> {
         "PIL.Image.ROTATE_90" | "PIL.Image.Transpose.ROTATE_90" => Some("Val::Int(2)".into()),
         "PIL.Image.ROTATE_180" | "PIL.Image.Transpose.ROTATE_180" => Some("Val::Int(3)".into()),
         "PIL.Image.ROTATE_270" | "PIL.Image.Transpose.ROTATE_270" => Some("Val::Int(4)".into()),
-        "sqlite3.Row" => Some("Val::Str(\"sqlite3.Row\".to_owned())".into()),
+        "sqlite3.Row" | "aiosqlite.Row" => Some("Val::Str(\"sqlite3.Row\".to_owned())".into()),
         "cryptography.hazmat.primitives.serialization.Encoding.Raw" => {
             Some("Val::Str(\"Raw\".to_owned())".into())
         }
@@ -6333,6 +6377,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     fn emit_name(&mut self, name: &str) -> Result<String, String> {
+        if self.class_bindings.contains(name) && !self.is_local_var(name) {
+            return Ok(format!("rt.get_self({name:?})"));
+        }
+        if self.is_top_init && matches!(self.self_mode, SelfMode::Module) && name == "strings" {
+            return Ok("rt.get_self(\"strings\")".into());
+        }
         match name {
             "True" => return Ok("Val::Bool(true)".into()),
             "False" => return Ok("Val::Bool(false)".into()),

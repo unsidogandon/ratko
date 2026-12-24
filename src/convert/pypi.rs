@@ -135,6 +135,8 @@ const USERBOT_MODULES: &[&str] = &[
 ];
 
 const BUILTIN_ADAPTERS: &[&str] = &[
+    "aiosqlite",
+    "cloudscraper",
     "cachetools",
     "aiohttp",
     "requests",

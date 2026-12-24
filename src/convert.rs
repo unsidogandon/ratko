@@ -122,6 +122,13 @@ pub async fn convert(bytes: &[u8], native_only: bool) -> Result<(Vec<u8>, Vec<u8
         .map(|d| d.join(".ratko/pylibs"))
         .unwrap_or_else(|_| Path::new(".ratko/pylibs").to_path_buf());
     if !native_only && let Ok(text) = std::str::from_utf8(bytes) {
+        if text.contains("import_lib") {
+            let root = pylibs.clone();
+            let source = text.to_owned();
+            tokio::task::spawn_blocking(move || bundle::prepare_libraries(&source, &root))
+                .await
+                .map_err(|e| e.to_string())??;
+        }
         let needed = pypi::detect_packages(text);
         if !needed.is_empty() {
             let installed = pypi::ensure(&pylibs, &needed).await;
@@ -448,6 +455,79 @@ class ExtrasDemo(loader.Module):
             .call("extras123", "", &Dict::new())
             .unwrap();
         assert_eq!(reply, "abc|XYc|258|14|True");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rustc with wasm32-unknown-unknown"]
+    async fn ordered_config_and_async_sqlite_roundtrip() {
+        let src = r#"
+from .. import loader, utils
+import aiosqlite
+class Demo(loader.Module):
+    icons = {"ok":"yes"}
+    strings = {"name":"Demo","title":"Result: " + icons["ok"]}
+    title = strings["title"]
+    def __init__(self):
+        self.original = {"limit":4}
+        self.config = loader.ModuleConfig("options",self.original.copy(),"Limits")
+    async def sqlcheckcmd(self, message):
+        async with aiosqlite.connect(":memory:") as db:
+            await db.execute("CREATE TABLE scores (n INTEGER)")
+            await db.execute("INSERT INTO scores VALUES (?)", (self.config["options"]["limit"],))
+            await db.commit()
+            rows = await db.execute_fetchall("SELECT n FROM scores")
+            await utils.answer(message, f"{self.title}:{rows[0][0]}")
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        write_module(dir.path(), &generate(src).unwrap()).unwrap();
+        let (bytes, _) = compile(dir.path()).await.unwrap();
+        let mut plugins = crate::plugins::Plugins::open(&dir.path().join("installed")).unwrap();
+        let id = plugins.install(&bytes, &Dict::new()).unwrap();
+        assert_eq!(
+            plugins.items[&id]
+                .call("sqlcheck", "", &Dict::new())
+                .unwrap(),
+            "Result: yes:4"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rustc with wasm32-unknown-unknown"]
+    async fn library_lifecycle_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://raw.githubusercontent.com/example/libs/main/calc.py";
+        let key = format!("{}.py", bundle::library_name(url).unwrap());
+        fs::write(
+            dir.path().join(key),
+            r#"
+from .. import loader
+class MathLib(loader.Library):
+    async def init(self):
+        self.offset = 7
+    def compute(self, x):
+        return x + self.offset
+"#,
+        )
+        .unwrap();
+        let src = r#"
+from .. import loader, utils
+class Example(loader.Module):
+    strings={"name":"Example"}
+    async def client_ready(self):
+        self.lib = await self.import_lib("https://raw.githubusercontent.com/example/libs/main/calc.py", suspend_on_error=True)
+    async def mathcmd(self,message):
+        await utils.answer(message, str(self.lib.compute(35)))
+"#;
+        bundle::prepare_libraries(src, dir.path()).unwrap();
+        let code = generate_with_pylibs(src, Some(dir.path())).unwrap();
+        write_module(dir.path(), &code).unwrap();
+        let (bytes, _) = compile(dir.path()).await.unwrap();
+        let mut plugins = crate::plugins::Plugins::open(&dir.path().join("installed")).unwrap();
+        let id = plugins.install(&bytes, &Dict::new()).unwrap();
+        assert_eq!(
+            plugins.items[&id].call("math", "", &Dict::new()).unwrap(),
+            "42"
+        );
     }
 
     #[tokio::test]
