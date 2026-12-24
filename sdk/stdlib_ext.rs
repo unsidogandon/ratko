@@ -40,7 +40,7 @@ fn call_stdlib_ext(
             Ok(Val::Str(ext_strftime(&fmt, &parts, Some(0), Some("UTC"))))
         })()),
         "datetime.datetime" => Some(ext_datetime_ctor(pos, kw)),
-        "datetime.datetime.now" => Some((|| {
+        "datetime.datetime.now" | "datetime.datetime.today" => Some((|| {
             let tz = pos
                 .first()
                 .or_else(|| ext_kw_get(&kw, "tz"))
@@ -158,7 +158,15 @@ fn call_stdlib_ext(
                 b[14],
                 b[15]
             );
-            Ok(Val::Str(uuid_str))
+            Ok(Val::obj(
+                "UUID",
+                vec![
+                    ("hex", Val::Str(uuid_str.replace('-', ""))),
+                    ("str", Val::Str(uuid_str)),
+                    ("bytes", Val::Bytes(b)),
+                    ("version", Val::Int(4)),
+                ],
+            ))
         })()),
         "secrets.token_bytes" => Some((|| {
             let n = ext_token_nbytes(&pos, &kw)?;
@@ -1054,13 +1062,26 @@ fn call_stdlib_ext(
                 .cloned()
                 .unwrap_or(Val::None))
         })()),
-        "grapheme.graphemes" | "grapheme.length" | "grapheme.slice" => Some((|| {
+        "emoji.distinct_emoji_list"
+        | "grapheme.graphemes"
+        | "grapheme.length"
+        | "grapheme.slice" => Some((|| {
             let text = pos
                 .first()
                 .ok_or_else(|| PyErr::new("TypeError", "missing text"))?
                 .to_str();
             let parts = rt.rpc(Val::Dict(vec![
-                ("op".into(), Val::Str("graphemes".into())),
+                (
+                    "op".into(),
+                    Val::Str(
+                        if name == "emoji.distinct_emoji_list" {
+                            "distinct_emoji"
+                        } else {
+                            "graphemes"
+                        }
+                        .into(),
+                    ),
+                ),
                 ("text".into(), Val::Str(text)),
             ]))?;
             match name {

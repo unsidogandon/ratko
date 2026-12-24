@@ -32,6 +32,12 @@ fn generate_with_pylibs(src: &str, pylibs: Option<&Path>) -> Result<String> {
 pub fn worker() -> Result<()> {
     let src = fs::read_to_string("input.py").map_err(|_| "Нужен исходник UTF-8")?;
     let pylibs = std::env::var_os("RATKO_PYLIBS").map(std::path::PathBuf::from);
+    if std::env::args().nth(2).as_deref() == Some("--prepare-libraries") {
+        let root = pylibs
+            .as_deref()
+            .ok_or("Укажи RATKO_PYLIBS для кэша библиотек")?;
+        return bundle::prepare_libraries(&src, root);
+    }
     match generate_with_pylibs(src.trim_start_matches('\u{feff}'), pylibs.as_deref()) {
         Ok(code) => {
             let packages = deps::packages(&src);
@@ -466,6 +472,10 @@ from ..pointers import PointerDict
 from datetime import datetime, timedelta
 import feedparser
 import grapheme
+import emoji
+distinct = getattr(emoji, "distinct_emoji_list", None)
+import uuid
+import logging
 class Storage:
     def __init__(self, read, write):
         self.read = read
@@ -489,6 +499,22 @@ class Sample(loader.Module):
         await utils.answer(message, f"{self.storage.test()}|{copy['key']}|{dt.month}|{diff.days}|{rss.entries[0].title}|{name}|{self.config['value']}")
     async def gallerycmd(self,message):
         await self.inline.gallery(message,["https://example.org/a","https://example.org/b"],caption=["start",grapheme.slice("🇷🇺abc",0,1)])
+    async def compatcmd(self,message):
+        if distinct("a👩‍💻1👩‍💻🇷🇺") != ["👩‍💻","🇷🇺"]:
+            raise ValueError("emoji segmentation")
+        await self.invoke("fconfig", "Sample value 12")
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        log = logging.getLogger("demo")
+        log.addHandler(handler)
+        key = uuid.uuid4()
+        try:
+            int("no")
+        except ValueError as exc:
+            msg = exc.args[0]
+        await utils.answer(message, f"{len(key.hex)}|{len(str(key))}|{self.config['value']}|{'Straße'.casefold()}|{len(msg)>0}")
+    async def cfgmenucmd(self,message):
+        await self.allmodules.commands["config"](message)
 "#;
         let dir = tempfile::tempdir().unwrap();
         write_module(dir.path(), &generate(src).unwrap()).unwrap();
@@ -499,6 +525,15 @@ class Sample(loader.Module):
             .preview("sanity", "", &Dict::new(), None, 1)
             .unwrap();
         assert_eq!(reply, "42|value|3|3|a & b|loader|7");
+        let (reply, _) = plugins.items[&id]
+            .preview("compat", "", &Dict::new(), None, 1)
+            .unwrap();
+        assert_eq!(reply, "32|36|12|strasse|True");
+        let err = plugins.items[&id]
+            .preview("cfgmenu", "", &Dict::new(), None, 1)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("requires live mode"), "{err}");
         let (_, inline) = plugins.items[&id]
             .preview("gallery", "", &Dict::new(), None, 1)
             .unwrap();

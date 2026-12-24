@@ -208,6 +208,10 @@ async fn run(
         premium,
         runtime.bot.and_then(|b| b.id.bare_id()),
     );
+    plugin_host::set_companion(
+        me_id,
+        companion.as_ref().and_then(modules::Companion::log_api),
+    );
     let links = !premium && settings.ui.exteragram_emoji;
     if let Some(prev) = notice.as_ref() {
         if let Err(e) = modules::Companion::restart_status(

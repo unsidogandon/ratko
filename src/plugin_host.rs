@@ -69,6 +69,11 @@ pub struct InlineOutput {
 }
 
 static ACCOUNT: std::sync::RwLock<Option<(i64, Value, Option<i64>)>> = std::sync::RwLock::new(None);
+static COMPANION: std::sync::RwLock<Option<(i64, crate::modules::LogApi)>> =
+    std::sync::RwLock::new(None);
+pub(crate) fn set_companion(owner: i64, api: Option<crate::modules::LogApi>) {
+    *COMPANION.write().unwrap() = api.map(|api| (owner, api));
+}
 
 pub(crate) fn set_account(id: i64, name: &str, username: &str, premium: bool, bot: Option<i64>) {
     *ACCOUNT.write().unwrap() = Some((
@@ -106,6 +111,7 @@ pub struct HostState {
     pub last_msg_id: Option<i32>,
     pub last_text: String,
     pub pending_pager: Option<(Vec<String>, String, String, String)>,
+    pub(crate) open_config: bool,
     pub temp_dir: Option<tempfile::TempDir>,
     pub files: BTreeMap<String, (PathBuf, String)>,
     pub(crate) images: imaging::ImageStore,
@@ -144,6 +150,7 @@ impl HostState {
             last_msg_id: None,
             last_text: String::new(),
             pending_pager: None,
+            open_config: false,
             temp_dir: None,
             files: BTreeMap::new(),
             images: imaging::ImageStore::default(),
@@ -269,6 +276,7 @@ impl HostState {
                     | "hash"
                     | "feed_parse"
                     | "graphemes"
+                    | "distinct_emoji"
                     | "loop_control"
                     | "crypto"
             )
@@ -292,11 +300,23 @@ impl HostState {
             "lang" => Ok(json!(self.lang)),
             "get_me" => Ok(json!({"id": self.me_id, "user": self.account_info().0})),
             "get_reply_message" => Ok(self.op_get_reply()),
+            "bot_username" | "bot_notice" => self.op_companion(&req),
             "asset_channel" | "content_channel" => self.op_asset_channel(&req),
             "db_get" => self.op_db_get(&req),
             "db_set" => self.op_db_set(&req),
             "cfg_get" => Ok(self.op_cfg_get(&req)),
             "cfg_set" => Ok(self.op_cfg_set(&req)),
+            "open_config" => {
+                if self.callback.is_some()
+                    || self.cmd.starts_with("__")
+                    || !self.msg.as_ref().is_some_and(Message::outgoing)
+                {
+                    Err("Настройки доступны из исходящей команды".into())
+                } else {
+                    self.open_config = true;
+                    Ok(json!({"ok":true}))
+                }
+            }
             "answer" => self.op_answer(&req),
             "answer_file" => self.op_send_file(&req),
             "reply" => self.op_reply(&req),
@@ -353,13 +373,27 @@ impl HostState {
             "send_file" => self.op_send_file(&req),
             "http" => self.op_http(&req),
             "feed_parse" => parse_feed(req["xml"].as_str().unwrap_or("")),
-            "graphemes" => {
+            "graphemes" | "distinct_emoji" => {
                 use unicode_segmentation::UnicodeSegmentation;
                 let text = req["text"].as_str().unwrap_or_default();
                 if text.len() > 256 * 1024 {
                     Err("Grapheme input too large".into())
                 } else {
-                    Ok(json!(text.graphemes(true).collect::<Vec<_>>()))
+                    if op == "distinct_emoji" {
+                        static EMOJI: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+                            || {
+                                regex::Regex::new(r"\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\u{fe0f}?\u{20e3}").unwrap()
+                            },
+                        );
+                        let mut seen = std::collections::HashSet::new();
+                        Ok(json!(
+                            text.graphemes(true)
+                                .filter(|s| EMOJI.is_match(s) && seen.insert(*s))
+                                .collect::<Vec<_>>()
+                        ))
+                    } else {
+                        Ok(json!(text.graphemes(true).collect::<Vec<_>>()))
+                    }
                 }
             }
             "regex" => self.op_regex(&req),
@@ -644,6 +678,34 @@ impl HostState {
         } else {
             json!({"message": Value::Null})
         }
+    }
+
+    fn op_companion(&self, req: &Value) -> Result<Value, String> {
+        let api = COMPANION
+            .read()
+            .map_err(|_| "Inline-бот недоступен")?
+            .as_ref()
+            .filter(|(owner, _)| *owner == self.me_id)
+            .map(|(_, api)| api.clone())
+            .ok_or("Inline-бот не подключён")?;
+        if req["op"] == "bot_username" {
+            return Ok(json!(api.username.as_ref()));
+        }
+        if self.callback.is_some()
+            || !self.msg.as_ref().is_some_and(Message::outgoing)
+            || self.cmd.starts_with("__")
+            || req["chat_id"].as_i64() != Some(self.me_id)
+        {
+            return Err("Уведомление доступно только владельцу из исходящей команды".into());
+        }
+        let text = req["text"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.encode_utf16().count() <= 4096)
+            .ok_or("Недопустимый текст уведомления")?;
+        self.handle
+            .as_ref()
+            .ok_or("Нет runtime")?
+            .block_on(api.module_notice(self.me_id, text))
     }
 
     fn op_cfg_get(&self, req: &Value) -> Value {
@@ -1674,8 +1736,12 @@ impl HostState {
         }
         let agent: ureq::Agent = cfg.build().into();
 
-        let mut response = if method == "POST" {
-            let mut builder = agent.post(url);
+        let mut response = if matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
+            let mut builder = match method.as_str() {
+                "PUT" => agent.put(url),
+                "PATCH" => agent.patch(url),
+                _ => agent.post(url),
+            };
             if let Some(hdrs) = req["headers"].as_object() {
                 for (k, v) in hdrs {
                     if let Some(vs) = v.as_str() {
@@ -1743,7 +1809,12 @@ impl HostState {
                 builder.send(body).map_err(|e| e.to_string())?
             }
         } else {
-            let mut builder = agent.get(url);
+            let mut builder = match method.as_str() {
+                "GET" => agent.get(url),
+                "HEAD" => agent.head(url),
+                "DELETE" => agent.delete(url),
+                _ => return Err("Unsupported HTTP method".into()),
+            };
             if let Some(hdrs) = req["headers"].as_object() {
                 for (k, v) in hdrs {
                     if let Some(vs) = v.as_str() {

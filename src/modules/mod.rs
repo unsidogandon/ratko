@@ -90,6 +90,10 @@ macro_rules! registry {
                             next.options.extend(out.dirty_options);
                             ctx.settings.replace(next)?;
                         }
+                        if out.open_config {
+                            let name=ctx.runtime.plugins.items[&id].info.name.clone();
+                            return config::open(&ctx,&name).await;
+                        }
                         if let Some(form) = out.inline.form {
                             return config::open_form(&mut ctx, id, form, reply, peer).await;
                         }

@@ -208,6 +208,9 @@ const MUTATING_METHODS: &[&str] = &[
     "setdefault",
     "add",
     "add_field",
+    "setFormatter",
+    "addHandler",
+    "setLevel",
     "write",
     "writelines",
     "seek",
@@ -3689,6 +3692,7 @@ fn emit_dispatchers(ctx: &TranspileCtx<'_>, helper_classes: &[HelperClassInfo<'_
     out.push_str(
         "fn __py_call_val(rt: &mut Rt, mut f: Val, pos: Vec<Val>, kw: Vec<(String, Val)>) -> PyRes<Val> {\n",
     );
+    out.push_str("    if matches!(&f,Val::Obj(k,_) if k==\"ConfigCommand\") { rt.rpc(Val::Dict(vec![(\"op\".into(),Val::Str(\"open_config\".into()))]))?; return Ok(Val::None); }\n");
     out.push_str("    if matches!(&f,Val::Obj(k,_) if k==\"ModuleBinding\") { let key=pos.first().ok_or_else(||PyErr::new(\"TypeError\",\"missing key\"))?.to_str(); let ns=rt.get_self(\"name\").to_str(); let val=pos.get(1).cloned().unwrap_or(Val::None); if f.get_attr(\"name\")?.to_str()==\"get\" {return rt.db_get(&ns,&key,val)} rt.db_set(&ns,&key,val)?; return Ok(Val::None); }\n");
     out.push_str(
         "    if let Val::Obj(ref k, _) = f {\n\
@@ -3928,6 +3932,7 @@ fn emit_dispatchers(ctx: &TranspileCtx<'_>, helper_classes: &[HelperClassInfo<'_
 
     // 3. __py_getattr
     out.push_str("fn __py_getattr(rt: &mut Rt, v: &Val, name: &str) -> PyRes<Val> {\n");
+    out.push_str("    if matches!(v,Val::Obj(k,_) if (k==\"Inline\" && name==\"bot_username\") || (k==\"InlineBot\" && name==\"username\")) {return rt.rpc(Val::Dict(vec![(\"op\".into(),Val::Str(\"bot_username\".into()))]));}\n");
     out.push_str("    if let Val::Obj(kind,_) = v { if name==\"__class__\" {return Ok(Val::obj(\"type\",vec![(\"__name__\",Val::Str(kind.clone()))]));} if kind==\"Client\" && matches!(name,\"tg_id\"|\"_tg_id\") {return Ok(rt.get_self(\"_tg_id\"));} }\n");
     out.push_str("    if name == \"hikka_me\" && matches!(v,Val::Obj(k,_) if k==\"Client\") {return Ok(rt.get_self(\"_me\"));}\n");
     out.push_str(
@@ -6458,6 +6463,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             ));
         }
         if let Some(canon) = self.imports.get(name).cloned() {
+            if canon == "emoji" {
+                self.ctx
+                    .ref_builtins
+                    .insert("emoji.distinct_emoji_list".into());
+                return Ok(r#"Val::obj("Module",vec![("distinct_emoji_list",Val::Str("__builtin:emoji.distinct_emoji_list".into()))])"#.into());
+            }
             if let Some(c) = stdlib_constant_expr(&canon) {
                 return Ok(c);
             }
@@ -6842,6 +6853,10 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let (setup, pos_var, kw_var) =
                             self.emit_call_args(&c.args, &c.keywords, depth)?;
                         return Ok(format!("{{ {setup}{rfn}(rt, {pos_var}, {kw_var})? }}"));
+                    }
+                    if mname == "invoke" {
+                        let (setup, pos, kw) = self.emit_call_args(&c.args, &c.keywords, depth)?;
+                        return Ok(format!("{{ {setup} py_invoke_config(rt,{pos},{kw})? }}"));
                     }
                     if mname == "animate" {
                         let (setup, pos, kw) = self.emit_call_args(&c.args, &c.keywords, depth)?;
@@ -7677,8 +7692,30 @@ const RUNTIME_HELPERS: &str = r#"enum Ctrl {
     Return(Val),
 }
 
+fn py_invoke_config(rt:&mut Rt,pos:Vec<Val>,kw:Vec<(String,Val)>)->PyRes<Val>{
+    let command=pos.first().or_else(||kw.iter().find(|(k,_)|k=="command").map(|(_,v)|v)).map(Val::to_str).unwrap_or_default();
+    let args=pos.get(1).or_else(||kw.iter().find(|(k,_)|k=="args").map(|(_,v)|v)).map(Val::to_str).unwrap_or_default();
+    let name=rt.get_self("name").to_str();
+    let own=|s:&str| s.trim().trim_end_matches("Mod").eq_ignore_ascii_case(name.trim().trim_end_matches("Mod"));
+    match command.trim_start_matches('.') {
+        "config"|"cfg" if args.trim().is_empty()||own(&args)=>{
+            rt.rpc(Val::Dict(vec![("op".into(),Val::Str("open_config".into()))]))?;
+            Ok(Val::None)
+        }
+        "fconfig"|"fcfg"=>{
+            let (target,rest)=args.split_once(char::is_whitespace).ok_or_else(||PyErr::new("ValueError","missing option"))?;
+            let (key,value)=rest.trim_start().split_once(char::is_whitespace).ok_or_else(||PyErr::new("ValueError","missing value"))?;
+            if !own(target)||!rt.config_defaults.iter().any(|(k,_)|k==key){return Err(PyErr::new("PermissionError","unknown local option"));}
+            rt.set_config(key,Val::Str(value.trim().to_owned()))?;
+            Ok(Val::None)
+        }
+        _=>Err(PyErr::new("NotImplementedError","only local config commands are supported by invoke")),
+    }
+}
+
 fn py_err_val(e: &PyErr) -> Val {
-    Val::Str(e.msg.clone())
+    let args=if e.msg.is_empty(){vec![]}else{vec![Val::Str(e.msg.clone())]};
+    Val::obj(&e.kind,vec![("args",Val::List(args)),("__error_text",Val::Str(e.msg.clone()))])
 }
 
 fn py_err_matches(e: &PyErr, names: &[&str]) -> bool {

@@ -80,15 +80,64 @@ const IGNORED_ROOTS: &[&str] = &[
     "aiohttp_proxy",
 ];
 
+#[derive(Debug)]
+struct LibraryResolver;
+
+impl ureq::unversioned::resolver::Resolver for LibraryResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addresses = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)?;
+        for addr in addresses.iter() {
+            let public = match addr.ip().to_canonical() {
+                std::net::IpAddr::V4(ip) => {
+                    let [a, b, _, _] = ip.octets();
+                    a != 0
+                        && a < 224
+                        && !ip.is_private()
+                        && !ip.is_loopback()
+                        && !ip.is_link_local()
+                        && !ip.is_documentation()
+                        && !(a == 100 && (64..128).contains(&b))
+                        && !(a == 198 && (18..=19).contains(&b))
+                        && !(a == 192 && b == 0)
+                }
+                std::net::IpAddr::V6(ip) => {
+                    let s = ip.segments();
+                    s[0] & 0xe000 == 0x2000
+                        && s[0] != 0x2002
+                        && !(s[0] == 0x2001 && (s[1] == 0xdb8 || s[1] < 0x200))
+                }
+            };
+            if !public {
+                return Err(ureq::Error::HostNotFound);
+            }
+        }
+        Ok(addresses)
+    }
+}
+
 pub(super) fn library_name(url: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let path = url.strip_prefix("https://raw.githubusercontent.com/")?;
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    if url.len() > 2048
+        || !host.contains('.')
+        || host.split('.').any(|part| {
+            part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return None;
+    }
     if !path.ends_with(".py")
-        || path.split('/').count() < 4
         || path.split('/').any(|s| {
             s.is_empty()
                 || matches!(s, "." | "..")
                 || !s
+                    .replace("%20", "_")
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
@@ -170,12 +219,17 @@ pub(super) fn prepare_libraries(src: &str, root: &Path) -> Result<(), String> {
     if urls.len() > 4 {
         return Err("Слишком много внешних библиотек (максимум 4)".into());
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .https_only(true)
+        .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(std::time::Duration::from_secs(12)))
-        .build()
-        .into();
+        .build();
+    let agent = ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        LibraryResolver,
+    );
     for (name, url) in urls {
         let target = root.join(format!("{name}.py"));
         if target.is_file() {
@@ -2818,6 +2872,23 @@ fn make_assign_attr(obj: impl Into<String>, attr: impl Into<String>, value: E) -
 mod tests {
     use super::*;
     use rustpython_parser::ast::Ranged;
+    #[test]
+    fn library_source_restrictions() {
+        assert!(library_name("https://example.org/lib%20dir/demo.py").is_some());
+        for url in [
+            "http://example.org/a.py",
+            "https://x@y.example/a.py",
+            "https://example.org/a/../b.py",
+            "https://example.org/%2f.py",
+            "https://example.org:443/a.py",
+        ] {
+            assert!(library_name(url).is_none(), "{url}");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = "class Sample:\n    async def client_ready(self):\n        self.lib = await self.import_lib('https://127.0.0.1/test.py')";
+        assert!(prepare_libraries(source, root.path()).is_err());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
 
     fn parse(src: &str) -> Vec<S> {
         ast::Suite::parse(src, "main.py").expect("valid test python")

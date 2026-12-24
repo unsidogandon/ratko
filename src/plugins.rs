@@ -58,6 +58,7 @@ pub struct Plugin {
 }
 
 pub struct RunOutput {
+    pub open_config: bool,
     pub inline: crate::plugin_host::InlineOutput,
     pub text: String,
     pub answered: bool,
@@ -463,6 +464,7 @@ impl Plugin {
             last_msg_id: None,
             last_text: String::new(),
             pending_pager: None,
+            open_config: false,
             temp_dir: None,
             files: BTreeMap::new(),
             images: Default::default(),
@@ -489,6 +491,7 @@ impl Plugin {
             }
         }
         Ok(RunOutput {
+            open_config: final_state.open_config,
             inline: final_state.inline,
             text,
             answered: final_state.answered,

@@ -10,11 +10,16 @@ use std::{sync::Arc, time::Duration};
 
 #[derive(Clone)]
 pub(crate) struct Api {
+    pub(crate) username: Arc<str>,
     token: Arc<str>,
     agent: ureq::Agent,
     traces:Arc<std::sync::Mutex<std::collections::VecDeque<(i64,i64,String)>>>,
 }
 impl Api {
+    pub(crate) async fn module_notice(&self, owner:i64,text:&str)->std::result::Result<Value,String>{
+        let sent=self.request("sendMessage",json!({"chat_id":owner,"text":text,"link_preview_options":{"is_disabled":true}})).await.map_err(|e|e.to_string())?;
+        Ok(json!({"id":sent["message_id"],"message_id":sent["message_id"],"text":text,"chat_id":owner}))
+    }
     async fn request(&self, method: &'static str, params: Value) -> Result<Value> {
         let api = self.clone();
         // Never propagate an HTTP error containing the request URL.
@@ -66,6 +71,7 @@ impl Api {
     pub async fn connect(user: &Client) -> Result<(Self, PeerRef)> {
         let mut reg = provision::ensure(user).await?;
         let api = Self {
+            username:Arc::from(reg.username.as_str()),
             traces:Default::default(),
             token: Arc::from(reg.token.as_str()),
             agent: ureq::Agent::config_builder()

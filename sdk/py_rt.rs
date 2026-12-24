@@ -214,6 +214,9 @@ impl Val {
                 format!("{{{}}}", inner.join(", "))
             }
             Val::Obj(kind, fields) => {
+                if let Some(Val::Str(msg)) = self.dict_get("__error_text") {
+                    return msg.clone();
+                }
                 if kind == "PathObj"
                     && let Some((_, Val::Str(p))) = fields.iter().find(|(k, _)| k == "path")
                 {
@@ -2707,10 +2710,16 @@ impl Rt {
             return v.clone();
         }
         match name {
-            "allmodules" => Val::obj(
-                "ModuleRegistry",
-                vec![("commands", self.get_self("commands"))],
-            ),
+            "allmodules" => {
+                let mut commands = self.get_self("commands");
+                if !matches!(commands, Val::Dict(_)) {
+                    commands = Val::Dict(Vec::new());
+                }
+                for name in ["config", "cfg"] {
+                    commands.dict_set(name.into(), Val::obj("ConfigCommand", vec![]));
+                }
+                Val::obj("ModuleRegistry", vec![("commands", commands)])
+            }
             "client" | "_client" => Val::obj("Client", vec![]),
             "db" | "_db" => Val::obj("DB", vec![]),
             "inline" => {
@@ -3070,6 +3079,30 @@ impl Rt {
                         recv.store_cache(items);
                         Ok(result)
                     }
+                    "InlineBot" if name == "send_message" => {
+                        let chat = pos
+                            .first()
+                            .or_else(|| kw_get(&kw, "chat_id"))
+                            .ok_or_else(|| PyErr::new("TypeError", "missing chat_id"))?
+                            .to_int()?;
+                        let text = pos
+                            .get(1)
+                            .or_else(|| kw_get(&kw, "text"))
+                            .ok_or_else(|| PyErr::new("TypeError", "missing text"))?
+                            .to_str();
+                        let result = self.rpc(Val::Dict(vec![
+                            ("op".into(), Val::Str("bot_notice".into())),
+                            ("chat_id".into(), Val::Int(chat)),
+                            ("text".into(), Val::Str(text)),
+                        ]))?;
+                        Ok(Val::obj(
+                            "BotMessage",
+                            vec![
+                                ("message_id", result.get_attr("message_id")?),
+                                ("text", result.get_attr("text")?),
+                            ],
+                        ))
+                    }
                     "InlineBot" if name == "get_me" => {
                         let id = recv.get_attr("id")?;
                         if !id.truthy() {
@@ -3364,7 +3397,24 @@ impl Rt {
                             format!("Queue has no method '{name}'"),
                         )),
                     },
+                    "StreamHandler" if name == "setFormatter" => {
+                        recv.set_attr("formatter", pos.first().cloned().unwrap_or(Val::None));
+                        Ok(Val::None)
+                    }
                     "Logger" => match name {
+                        "addHandler" => {
+                            let mut handlers = recv
+                                .dict_get("handlers")
+                                .and_then(|h| h.to_iter().ok())
+                                .unwrap_or_default();
+                            handlers.push(
+                                pos.first()
+                                    .ok_or_else(|| PyErr::new("TypeError", "missing handler"))?
+                                    .clone(),
+                            );
+                            recv.set_attr("handlers", Val::List(handlers));
+                            Ok(Val::None)
+                        }
                         "setLevel" => {
                             let level = pos
                                 .first()
@@ -3633,6 +3683,11 @@ impl Rt {
             }
             #[cfg(not(rt_no_events))]
             "list_event_handlers" => Ok(self.event_list()),
+            "is_bot" => Ok(self
+                .get_self("_me")
+                .dict_get("bot")
+                .cloned()
+                .unwrap_or(Val::Bool(false))),
             "get_me" => {
                 let resp = self.rpc(Val::dict(vec![(
                     Val::Str("op".into()),
@@ -8129,7 +8184,8 @@ impl Rt {
                 }
             }
             #[cfg(not(rt_no_http))]
-            "requests.get" | "requests.post" | "httpx.get" | "httpx.post" | "httpx.put"
+            "requests.get" | "requests.post" | "requests.put" | "requests.patch"
+            | "requests.head" | "requests.delete" | "httpx.get" | "httpx.post" | "httpx.put"
             | "httpx.delete" | "httpx.patch" | "httpx.head" => {
                 let method = name.split_once('.').unwrap().1;
                 let session = Val::obj(
@@ -8318,6 +8374,19 @@ impl Rt {
                 }
                 Ok(Val::None)
             }
+            "logging.StreamHandler" => {
+                Ok(Val::obj("StreamHandler", vec![("formatter", Val::None)]))
+            }
+            "logging.Formatter" => Ok(Val::obj(
+                "Formatter",
+                vec![(
+                    "fmt",
+                    pos.first()
+                        .or_else(|| kw_get(&kw, "fmt"))
+                        .cloned()
+                        .unwrap_or(Val::None),
+                )],
+            )),
             "logging.getLogger" => {
                 let lname = pos
                     .first()
@@ -9491,10 +9560,9 @@ fn call_str_method(s: &str, name: &str, pos: Vec<Val>, kw: Vec<(String, Val)>) -
         "replace" => (2, 3, &["", "", "count"]),
         "encode" => (0, 2, &["encoding", "errors"]),
         "format" => return Ok(Val::Str(Val::format_str(s, &pos, &kw))),
-        "lower" | "upper" | "title" | "capitalize" | "swapcase" | "isascii" | "istitle"
-        | "isdigit" | "isnumeric" | "isalpha" | "isalnum" | "isspace" | "islower" | "isupper" => {
-            (0, 0, &[])
-        }
+        "casefold" | "lower" | "upper" | "title" | "capitalize" | "swapcase" | "isascii"
+        | "istitle" | "isdigit" | "isnumeric" | "isalpha" | "isalnum" | "isspace" | "islower"
+        | "isupper" => (0, 0, &[]),
         _ => {
             return Err(PyErr::new(
                 "AttributeError",
@@ -9596,6 +9664,9 @@ fn call_str_method(s: &str, name: &str, pos: Vec<Val>, kw: Vec<(String, Val)>) -
             out.extend(std::iter::repeat_n(fill, pad - left));
             Ok(Val::Str(out))
         }
+        "casefold" => Ok(Val::Str(
+            s.to_lowercase().replace('ß', "ss").replace('ς', "σ"),
+        )),
         "lower" => Ok(Val::Str(if s.is_ascii() {
             s.to_ascii_lowercase()
         } else {
