@@ -665,6 +665,12 @@ pub fn transpile_with(
         logger_names,
         class_methods: mod_info.method_names.clone(),
         class_properties: mod_info.property_names.clone(),
+        class_setters: mod_info
+            .methods
+            .iter()
+            .filter(|m| m.setter)
+            .map(|m| m.fn_ref.name().to_owned())
+            .collect(),
         helper_class_names,
         helper_classes_meta: helper_classes
             .iter()
@@ -715,7 +721,7 @@ pub fn transpile_with(
         };
         mod_methods_rs.push_str(&emit_function(
             &mut ctx,
-            &rust_ident("pym_", m.fn_ref.name()),
+            &rust_ident(if m.setter { "pyset_" } else { "pym_" }, m.fn_ref.name()),
             &m.fn_ref,
             mode,
             None,
@@ -1932,6 +1938,7 @@ struct ConfigEntry<'a> {
 struct ModMethod<'a> {
     fn_ref: FnRef<'a>,
     is_static: bool,
+    setter: bool,
 }
 
 struct LoopEntry {
@@ -2210,7 +2217,49 @@ fn analyze_module_class<'a>(
     let (strings_ru_static, strings_ru_dynamic) =
         split_labels(tables.remove("strings_ru").unwrap_or_default(), const_strs);
     // Sub-pass B: class attrs, __init__ config extraction, methods, commands, watchers.
-    for stmt in &c.body {
+    let method_key = |stmt: &S| {
+        let (name, decorators) = match stmt {
+            S::FunctionDef(f) => (&f.name, &f.decorator_list),
+            S::AsyncFunctionDef(f) => (&f.name, &f.decorator_list),
+            _ => return None,
+        };
+        Some((name.to_string(), decorators.iter().any(|d| matches!(d, E::Attribute(a) if a.attr.as_str()=="setter" && ident(&a.value)==Some(name.as_str())))))
+    };
+    let last: BTreeMap<_, _> = c
+        .body
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| method_key(s).map(|k| (k, i)))
+        .collect();
+    for (i, stmt) in c.body.iter().enumerate() {
+        if let S::Assign(a) = stmt
+            && a.targets.len() == 1
+            && ident(&a.targets[0]) == Some("config")
+            && let E::Call(call) = &*a.value
+            && resolve_canonical_path(&call.func, imports)
+                .is_some_and(|p| p.rsplit('.').next() == Some("ModuleConfig"))
+        {
+            extract_config_args(call, imports, const_strs, &mut config_values);
+            continue;
+        }
+        if let Some(key) = method_key(stmt) {
+            if last[&key] != i {
+                continue;
+            }
+            if key.1 {
+                let fn_ref = match stmt {
+                    S::FunctionDef(f) => FnRef::Sync(f),
+                    S::AsyncFunctionDef(f) => FnRef::Async(f),
+                    _ => unreachable!(),
+                };
+                methods.push(ModMethod {
+                    fn_ref,
+                    is_static: false,
+                    setter: true,
+                });
+                continue;
+            }
+        }
         if doc_str(stmt).is_some() || matches!(stmt, S::Pass(_)) {
             continue;
         }
@@ -2496,6 +2545,7 @@ fn process_module_method<'a>(
     methods.push(ModMethod {
         fn_ref: f,
         is_static,
+        setter: false,
     });
 
     // Command detection
@@ -2714,7 +2764,9 @@ fn is_module_config_assign<'a>(
     imports: &BTreeMap<String, String>,
 ) -> Option<&'a ast::ExprCall> {
     let S::Assign(a) = stmt else { return None };
-    if a.targets.len() != 1 || !attr_eq(&a.targets[0], "self", "config") {
+    if a.targets.len() != 1
+        || !matches!(&a.targets[0], E::Attribute(attr) if ident(&attr.value)==Some("self"))
+    {
         return None;
     }
     let E::Call(call) = &*a.value else {
@@ -2737,55 +2789,64 @@ fn extract_config_from_init<'a>(
         let Some(call) = is_module_config_assign(stmt, imports) else {
             continue;
         };
-        let mut idx = 0usize;
-        while idx < call.args.len() {
-            let arg = &call.args[idx];
-            if let E::Call(cv) = arg {
-                let path = resolve_canonical_path(&cv.func, imports)
-                    .or_else(|| dotted_chain(&cv.func).map(|p| p.join(".")))
-                    .unwrap_or_default();
-                let short = path.rsplit('.').next().unwrap_or(&path);
-                if short == "ConfigValue" {
-                    let key_expr = cv.args.first().or_else(|| {
-                        cv.keywords
-                            .iter()
-                            .find(|k| k.arg.as_deref() == Some("option"))
-                            .map(|k| &k.value)
-                    });
-                    let def_expr = cv.args.get(1).or_else(|| {
-                        cv.keywords
-                            .iter()
-                            .find(|k| k.arg.as_deref() == Some("default"))
-                            .map(|k| &k.value)
-                    });
-                    if let (Some(ke), Some(de)) = (key_expr, def_expr)
-                        && let Some(key) = eval_const_str(ke, const_strs)
-                    {
-                        out.push(ConfigEntry {
-                            key,
-                            default_expr: de,
-                            manifest_default: eval_manifest_default(de, const_strs),
-                        });
-                    }
-                    idx += 1;
-                    continue;
-                }
-            }
-            // Legacy FTG/Hikka triple form: ModuleConfig("KEY", default, doc, ...)
-            if idx + 1 < call.args.len()
-                && let Some(key) = eval_const_str(arg, const_strs)
-            {
-                let de = &call.args[idx + 1];
-                out.push(ConfigEntry {
-                    key,
-                    default_expr: de,
-                    manifest_default: eval_manifest_default(de, const_strs),
+        extract_config_args(call, imports, const_strs, out);
+    }
+}
+
+fn extract_config_args<'a>(
+    call: &'a ast::ExprCall,
+    imports: &BTreeMap<String, String>,
+    const_strs: &BTreeMap<String, String>,
+    out: &mut Vec<ConfigEntry<'a>>,
+) {
+    let mut idx = 0usize;
+    while idx < call.args.len() {
+        let arg = &call.args[idx];
+        if let E::Call(cv) = arg {
+            let path = resolve_canonical_path(&cv.func, imports)
+                .or_else(|| dotted_chain(&cv.func).map(|p| p.join(".")))
+                .unwrap_or_default();
+            let short = path.rsplit('.').next().unwrap_or(&path);
+            if short == "ConfigValue" {
+                let key_expr = cv.args.first().or_else(|| {
+                    cv.keywords
+                        .iter()
+                        .find(|k| k.arg.as_deref() == Some("option"))
+                        .map(|k| &k.value)
                 });
-                idx += 3;
+                let def_expr = cv.args.get(1).or_else(|| {
+                    cv.keywords
+                        .iter()
+                        .find(|k| k.arg.as_deref() == Some("default"))
+                        .map(|k| &k.value)
+                });
+                if let (Some(ke), Some(de)) = (key_expr, def_expr)
+                    && let Some(key) = eval_const_str(ke, const_strs)
+                {
+                    out.push(ConfigEntry {
+                        key,
+                        default_expr: de,
+                        manifest_default: eval_manifest_default(de, const_strs),
+                    });
+                }
+                idx += 1;
                 continue;
             }
-            idx += 1;
         }
+        // Legacy FTG/Hikka triple form: ModuleConfig("KEY", default, doc, ...)
+        if idx + 1 < call.args.len()
+            && let Some(key) = eval_const_str(arg, const_strs)
+        {
+            let de = &call.args[idx + 1];
+            out.push(ConfigEntry {
+                key,
+                default_expr: de,
+                manifest_default: eval_manifest_default(de, const_strs),
+            });
+            idx += 3;
+            continue;
+        }
+        idx += 1;
     }
 }
 
@@ -2834,6 +2895,7 @@ struct TranspileCtx<'a> {
     logger_names: BTreeSet<String>,
     class_methods: BTreeSet<String>,
     class_properties: BTreeSet<String>,
+    class_setters: BTreeSet<String>,
     helper_class_names: BTreeSet<String>,
     helper_classes_meta: BTreeMap<String, HelperClassMeta>,
     nested_fns: Vec<NestedFn>,
@@ -3090,6 +3152,20 @@ fn emit_init_globals(
         let mut em = FnEmitter::new(ctx, SelfMode::None);
         em.is_top_init = true;
         for (attr_name, expr) in &hc.class_attrs {
+            let expr = if hc.is_dataclass
+                && let Some(field) = dataclass_field(expr, &em.imports)
+            {
+                let Some(value) = field
+                    .keywords
+                    .iter()
+                    .find(|k| k.arg.as_deref() == Some("default"))
+                else {
+                    continue;
+                };
+                &value.value
+            } else {
+                *expr
+            };
             let val_code = if hc.is_enum && is_enum_auto_call(expr, &em.imports) {
                 "{ __auto_idx += 1; Val::Int(__auto_idx) }".to_owned()
             } else {
@@ -3135,6 +3211,15 @@ fn emit_init_globals(
     Ok(format!(
         "fn init_globals(rt: &mut Rt) -> PyRes<()> {{\n{body}    Ok(())\n}}\n"
     ))
+}
+
+fn dataclass_field<'a>(
+    expr: &'a E,
+    imports: &BTreeMap<String, String>,
+) -> Option<&'a ast::ExprCall> {
+    let E::Call(call) = expr else { return None };
+    (resolve_canonical_path(&call.func, imports).as_deref() == Some("dataclasses.field"))
+        .then_some(call)
 }
 
 fn is_enum_auto_call(e: &E, imports: &BTreeMap<String, String>) -> bool {
@@ -3269,7 +3354,31 @@ fn emit_helper_class(
             for field in &hc.dataclass_fields {
                 let fname = &field.name;
                 let default_rs = if let Some(def) = field.default {
-                    em.emit_expr(def, 0)?
+                    if let Some(call) = dataclass_field(def, &em.imports) {
+                        if let Some(factory) = call
+                            .keywords
+                            .iter()
+                            .find(|k| k.arg.as_deref() == Some("default_factory"))
+                        {
+                            let value = em.emit_expr(&factory.value, 0)?;
+                            format!(
+                                "{{ let factory = {value}; __py_call_val(rt,factory,vec![],vec![])? }}"
+                            )
+                        } else if let Some(value) = call
+                            .keywords
+                            .iter()
+                            .find(|k| k.arg.as_deref() == Some("default"))
+                        {
+                            em.emit_expr(&value.value, 0)?
+                        } else {
+                            format!(
+                                "Err(PyErr::new(\"TypeError\", {:?}))?",
+                                format!("missing required field: {fname}")
+                            )
+                        }
+                    } else {
+                        em.emit_expr(def, 0)?
+                    }
                 } else {
                     "Val::None".to_owned()
                 };
@@ -3672,6 +3781,14 @@ fn emit_dispatchers(ctx: &TranspileCtx<'_>, helper_classes: &[HelperClassInfo<'_
         "fn __py_call_method(rt: &mut Rt, recv: &mut Val, name: &str, pos: Vec<Val>, kw: Vec<(String, Val)>) -> PyRes<Val> {\n",
     );
     out.push_str("    if name == \"run_in_executor\" && matches!(recv, Val::Obj(k, _) if k == \"EventLoop\") { if pos.len() < 2 { return Err(PyErr::new(\"TypeError\", \"run_in_executor expects (executor, func, *args)\")); } let func = pos[1].clone(); return __py_call_val(rt, func, pos[2..].to_vec(), kw); }\n");
+    out.push_str("    if matches!(recv, Val::Obj(k, _) if k == \"Self\") {\n        match name {\n        \"strings\" => return Ok(rt.get_string(&pos.first().map(Val::to_str).unwrap_or_default())),\n");
+    for method in &ctx.class_methods {
+        let func = rust_ident("pym_", method);
+        out.push_str(&format!(
+            "        {method:?} => return {func}(rt,pos,kw),\n"
+        ));
+    }
+    out.push_str("        _ => {}\n        }\n    }\n");
     out.push_str("    #[cfg(not(rt_no_tl))]\n    if name == \"client\" && matches!(recv, Val::Obj(k, _) if k == \"Message\") { return py_tl_invoke(rt, pos, kw); }\n");
     if !helper_classes.is_empty() {
         out.push_str("    if let Val::Obj(ref kind, _) = *recv {\n        let __kind = kind.clone();\n        match (__kind.as_str(), name) {\n");
@@ -3754,6 +3871,10 @@ fn emit_dispatchers(ctx: &TranspileCtx<'_>, helper_classes: &[HelperClassInfo<'_
 
     // 3. __py_getattr
     out.push_str("fn __py_getattr(rt: &mut Rt, v: &Val, name: &str) -> PyRes<Val> {\n");
+    out.push_str("    if name == \"hikka_me\" && matches!(v,Val::Obj(k,_) if k==\"Client\") {return Ok(rt.get_self(\"_me\"));}\n");
+    out.push_str(
+        "    if matches!(v, Val::Obj(k, _) if k == \"Self\") { return Ok(rt.get_self(name)); }\n",
+    );
     if !helper_classes.is_empty() {
         out.push_str("    if let Val::Str(ref s) = *v {\n        if let Some(cls) = s.strip_prefix(\"__cls:\") {\n            let __attr_key = format!(\"__clsattr_{cls}\");\n            let __cls_obj = rt.get_global(&__attr_key);\n            if let Ok(val) = __cls_obj.get_attr(name) {\n                return Ok(val);\n            }\n            match (cls, name) {\n");
         for hc in helper_classes {
@@ -4735,6 +4856,15 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             return Ok(String::new());
         }
         if self.skip_module_config && is_module_config_assign(stmt, &self.imports).is_some() {
+            if let S::Assign(a) = stmt
+                && let E::Attribute(attr) = &a.targets[0]
+                && attr.attr.as_str() != "config"
+            {
+                return Ok(format!(
+                    "    rt.set_self({:?}, rt.get_self(\"config\"));\n",
+                    attr.attr.as_str()
+                ));
+            }
             return Ok(String::new());
         }
         match stmt {
@@ -5515,6 +5645,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 if let Some(base) = ident(&a.value) {
                     if self.is_self_ident(base) {
                         return match &self.self_mode {
+                            SelfMode::Module if self.ctx.class_setters.contains(attr) => {
+                                let setter = rust_ident("pyset_", attr);
+                                Ok(format!(
+                                    "    {{ let value = {rhs}; {setter}(rt, vec![value], vec![])?; }}\n"
+                                ))
+                            }
                             SelfMode::Module => Ok(format!("    rt.set_self({attr:?}, {rhs});\n")),
                             SelfMode::Instance { .. } => {
                                 Ok(format!("    __self.set_attr({attr:?}, {rhs});\n"))
@@ -6259,12 +6395,24 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
     fn emit_attr(&mut self, a: &ast::ExprAttribute, depth: usize) -> Result<String, String> {
         let attr = a.attr.as_str();
+        if attr == "__name__"
+            && let E::Call(c) = &*a.value
+            && ident(&c.func) == Some("type")
+            && c.args.len() == 1
+        {
+            return self.emit_expr(&a.value, depth + 1);
+        }
         // self.<attr>
         if let Some(base) = ident(&a.value) {
             if self.is_self_ident(base) {
                 return match &self.self_mode {
                     SelfMode::Module => {
-                        if self.ctx.class_properties.contains(attr) {
+                        if attr == "__class__" {
+                            Ok(format!(
+                                "Val::obj(\"type\", vec![(\"__name__\", Val::Str({:?}.to_owned()))])",
+                                self.ctx.module_class_name
+                            ))
+                        } else if self.ctx.class_properties.contains(attr) {
                             let rfn = rust_ident("pym_", attr);
                             Ok(format!("{rfn}(rt, vec![], vec![])?"))
                         } else if self.ctx.class_methods.contains(attr) {
@@ -6463,8 +6611,6 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
 
         // The loader base and config have already been initialized by py_main.
         if self.skip_module_config
-            && c.args.is_empty()
-            && c.keywords.is_empty()
             && let E::Attribute(a) = c.func.as_ref()
             && a.attr.as_str() == "__init__"
             && let E::Call(sc) = a.value.as_ref()
@@ -6472,7 +6618,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             && sc.args.is_empty()
             && sc.keywords.is_empty()
         {
-            return Ok("Val::None".into());
+            let (setup, _, _) = self.emit_call_args(&c.args, &c.keywords, depth)?;
+            return Ok(format!("{{ {setup} Val::None }}"));
         }
         // 3. super().method(...) inside helper class instance method!
         if let E::Attribute(a) = c.func.as_ref()
@@ -6584,6 +6731,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                         let (setup, pos_var, kw_var) =
                             self.emit_call_args(&c.args, &c.keywords, depth)?;
                         return Ok(format!("{{ {setup}{rfn}(rt, {pos_var}, {kw_var})? }}"));
+                    }
+                    if mname == "import_lib" {
+                        let (setup, pos_var, kw_var) =
+                            self.emit_call_args(&c.args, &c.keywords, depth)?;
+                        return Ok(format!(
+                            "{{ {setup} let f = rt.get_self(\"import_lib\"); if matches!(f,Val::None) {{ Err(PyErr::new(\"ImportError\", \"self.import_lib: external loader library unavailable\"))? }} else {{ __py_call_val(rt,f,{pos_var},{kw_var})? }} }}"
+                        ));
                     }
                     let (setup, pos_var, kw_var) =
                         self.emit_call_args(&c.args, &c.keywords, depth)?;

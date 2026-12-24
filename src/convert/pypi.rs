@@ -135,6 +135,7 @@ const USERBOT_MODULES: &[&str] = &[
 ];
 
 const BUILTIN_ADAPTERS: &[&str] = &[
+    "cachetools",
     "aiohttp",
     "requests",
     "httpx",

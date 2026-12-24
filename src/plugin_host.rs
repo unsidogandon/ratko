@@ -66,6 +66,16 @@ pub struct InlineOutput {
     pub close: bool,
 }
 
+static ACCOUNT: std::sync::RwLock<Option<(i64, Value, Option<i64>)>> = std::sync::RwLock::new(None);
+
+pub(crate) fn set_account(id: i64, name: &str, username: &str, premium: bool, bot: Option<i64>) {
+    *ACCOUNT.write().unwrap() = Some((
+        id,
+        json!({"id":id,"name":name,"username":username,"premium":premium,"bot":false}),
+        bot,
+    ));
+}
+
 pub struct HostState {
     pub event_state: Option<Value>,
     pub callback: Option<Value>,
@@ -222,7 +232,7 @@ impl HostState {
         let res = match op {
             "ctx" => Ok(self.op_ctx()),
             "lang" => Ok(json!(self.lang)),
-            "get_me" => Ok(json!({"id": self.me_id, "user": {"id": self.me_id}})),
+            "get_me" => Ok(json!({"id": self.me_id, "user": self.account_info().0})),
             "get_reply_message" => Ok(self.op_get_reply()),
             "db_get" => self.op_db_get(&req),
             "db_set" => self.op_db_set(&req),
@@ -395,6 +405,15 @@ impl HostState {
             json!({"reply_to_msg_id":h.reply_to_msg_id,"reply_to_top_id":h.reply_to_top_id,"forum_topic":h.forum_topic}),
         )
     }
+    fn account_info(&self) -> (Value, Option<i64>) {
+        if self.mode == HostMode::Live
+            && let Some((id, user, bot)) = ACCOUNT.read().unwrap().as_ref()
+            && *id == self.me_id
+        {
+            return (user.clone(), *bot);
+        }
+        (json!({"id":self.me_id,"premium":false,"bot":false}), None)
+    }
     fn entity(p: &Peer) -> Value {
         match p {
             Peer::User(u) => {
@@ -456,6 +475,8 @@ impl HostState {
             "msg_id": msg_id,
             "sender_id": sender_id,
             "me_id": self.me_id,
+            "me": self.account_info().0,
+            "bot_id": self.account_info().1,
             "out": out,
             "is_private": is_private,
             "reply_to_id": reply_to_id,

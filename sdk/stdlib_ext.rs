@@ -936,7 +936,8 @@ fn call_stdlib_ext(
             let idx = ext_rand_below(rt, FACES.len() as u64) as usize;
             Ok(Val::Str(FACES[idx].to_owned()))
         })()),
-        "utils.rand" => Some((|| {
+        "contextvars.Context" | "contextvars.copy_context" => Some(Ok(Val::obj("Context",vec![]))),
+        "utils.rand" | "inline.rand" | "inline.utils.rand" => Some((|| {
             let size = pos
                 .first()
                 .and_then(|v| v.to_int().ok())

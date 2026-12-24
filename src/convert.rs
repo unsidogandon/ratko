@@ -452,6 +452,84 @@ class ExtrasDemo(loader.Module):
 
     #[tokio::test]
     #[ignore = "requires rustc with wasm32-unknown-unknown"]
+    async fn handler_initialization_roundtrip() {
+        let src = r#"
+from .. import loader, utils
+from dataclasses import dataclass, field
+import aiohttp
+@dataclass
+class Row:
+    values: list = field(default_factory=list)
+    title: str = field(default="OK")
+class Sample(loader.Module):
+    strings = {"name":"Sample"}
+    config = loader.ModuleConfig(loader.ConfigValue("mode", "local", "Mode"))
+    async def samplecmd(self, message):
+        a = Row()
+        b = Row()
+        a.values.append(3)
+        connector = aiohttp.TCPConnector(limit=2)
+        await connector.close()
+        await utils.answer(message, f"{a.title}|{len(a.values)}|{len(b.values)}|{self.config['mode']}|{connector.closed}|{self.client.hikka_me.premium}")
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        write_module(dir.path(), &generate(src).unwrap()).unwrap();
+        let (bytes, _) = compile(dir.path()).await.unwrap();
+        let mut plugins = crate::plugins::Plugins::open(&dir.path().join("installed")).unwrap();
+        let id = plugins.install(&bytes, &Dict::new()).unwrap();
+        assert_eq!(
+            plugins.items[&id].call("sample", "", &Dict::new()).unwrap(),
+            "OK|1|0|local|True|False"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rustc with wasm32-unknown-unknown"]
+    async fn properties_cache_and_helpers_roundtrip() {
+        let src = r#"
+from .. import loader, utils
+from cachetools import TTLCache
+
+def label(module):
+    return module.strings("key")
+
+class Demo(loader.Module):
+    strings = {"name":"Demo","key":"hello"}
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.cache = TTLCache(maxsize=2, ttl=60)
+    @property
+    def value(self):
+        return self._value
+    @value.setter
+    def value(self, v):
+        self._value = v + 1
+    def calc(self):
+        return 0
+    def calc(self):
+        return 5
+    async def democmd(self,message):
+        self.value = self.calc()
+        self.cache["a"] = self.value
+        self.cache["b"] = 2
+        self.cache["c"] = 3
+        expired = TTLCache(2, 0)
+        expired["a"] = 4
+        await utils.answer(message, f"{self.__class__.__name__}|{label(self)}|{self.value}|{self.cache.get('a', 0)}|{self.cache['b']}|{len(expired)}|{type(3).__name__}")
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        write_module(dir.path(), &generate(src).unwrap()).unwrap();
+        let (bytes, _) = compile(dir.path()).await.unwrap();
+        let mut plugins = crate::plugins::Plugins::open(&dir.path().join("installed")).unwrap();
+        let id = plugins.install(&bytes, &Dict::new()).unwrap();
+        assert_eq!(
+            plugins.items[&id].call("demo", "", &Dict::new()).unwrap(),
+            "Demo|hello|6|0|2|0|int"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rustc with wasm32-unknown-unknown"]
     async fn locale_mutations_roundtrip() {
         let src = r#"
 from .. import loader, utils

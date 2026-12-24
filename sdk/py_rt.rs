@@ -142,6 +142,7 @@ pub enum Val {
 impl Val {
     pub fn truthy(&self) -> bool {
         match self {
+            Val::Obj(k, _) if k == "TTLCache" => self.py_len().unwrap_or(0) != 0,
             Val::None => false,
             Val::Bool(b) => *b,
             Val::Int(n) => *n != 0,
@@ -635,6 +636,7 @@ impl Val {
 
     pub fn py_contains(&self, item: &Val) -> bool {
         match self {
+            Val::Obj(k, _) if k == "TTLCache" => self.get_item(item).is_ok(),
             Val::Str(s) => match item {
                 Val::Str(sub) => s.contains(sub.as_str()),
                 _ => false,
@@ -658,6 +660,7 @@ impl Val {
 
     pub fn py_len(&self) -> PyRes<i64> {
         match self {
+            Val::Obj(k, _) if k == "TTLCache" => Ok(self.cache_items()?.len() as i64),
             Val::Str(s) => Ok(s.chars().count() as i64),
             Val::Bytes(b) => Ok(b.len() as i64),
             Val::List(v) => Ok(v.len() as i64),
@@ -668,6 +671,12 @@ impl Val {
 
     pub fn get_item(&self, key: &Val) -> PyRes<Val> {
         match self {
+            Val::Obj(k, _) if k == "TTLCache" => self
+                .cache_items()?
+                .into_iter()
+                .find(|(stored, _, _)| stored.py_eq(key))
+                .map(|(_, v, _)| v)
+                .ok_or_else(|| PyErr::new("KeyError", key.to_str())),
             Val::List(v) => {
                 let i = resolve_index(key.index()?, v.len())
                     .ok_or_else(|| PyErr::new("IndexError", "list index out of range"))?;
@@ -712,6 +721,21 @@ impl Val {
 
     pub fn set_item(&mut self, key: Val, val: Val) -> PyRes<()> {
         match self {
+            Val::Obj(k, _) if k == "TTLCache" => {
+                let max = self.get_attr("maxsize")?.to_int()?;
+                if max < 1 {
+                    return Err(PyErr::new("ValueError", "value too large"));
+                }
+                let until = cache_now()? + self.get_attr("ttl")?.to_float()?;
+                let mut items = self.cache_items()?;
+                items.retain(|(stored, _, _)| !stored.py_eq(&key));
+                if items.len() >= max as usize {
+                    items.remove(0);
+                }
+                items.push((key, val, until));
+                self.store_cache(items);
+                Ok(())
+            }
             Val::List(v) => {
                 let i = resolve_index(key.index()?, v.len()).ok_or_else(|| {
                     PyErr::new("IndexError", "list assignment index out of range")
@@ -866,8 +890,42 @@ impl Val {
         }
     }
 
+    fn cache_items(&self) -> PyRes<Vec<(Val, Val, f64)>> {
+        let now = cache_now()?;
+        let Some(Val::List(rows)) = self.dict_get("_entries") else {
+            return Ok(Vec::new());
+        };
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let Val::List(parts) = row else {
+                    return None;
+                };
+                let [key, value, Val::Float(expiry)] = parts.as_slice() else {
+                    return None;
+                };
+                (*expiry > now).then(|| (key.clone(), value.clone(), *expiry))
+            })
+            .collect())
+    }
+
+    fn store_cache(&mut self, items: Vec<(Val, Val, f64)>) {
+        self.dict_set(
+            "_entries".into(),
+            Val::List(
+                items
+                    .into_iter()
+                    .map(|(k, v, t)| Val::List(vec![k, v, Val::Float(t)]))
+                    .collect(),
+            ),
+        );
+    }
+
     pub fn to_iter(&self) -> PyRes<Vec<Val>> {
         match self {
+            Val::Obj(k, _) if k == "TTLCache" => {
+                Ok(self.cache_items()?.into_iter().map(|(k, _, _)| k).collect())
+            }
             Val::List(v) => Ok(v.clone()),
             Val::Dict(m) => Ok(m.iter().map(|(k, _)| Val::Str(k.clone())).collect()),
             Val::Str(s) => Ok(s.chars().map(|c| Val::Str(c.to_string())).collect()),
@@ -1162,6 +1220,25 @@ fn format_float(f: f64) -> String {
     } else {
         s
     }
+}
+
+fn cache_now() -> PyRes<f64> {
+    let req = br#"{"op":"time"}"#;
+    let mut buf = [0u8; 128];
+    let n = unsafe {
+        host_call(
+            req.as_ptr() as i32,
+            req.len() as i32,
+            buf.as_mut_ptr() as i32,
+            buf.len() as i32,
+        )
+    };
+    if n <= 0 || n as usize > buf.len() {
+        return Err(PyErr::new("RuntimeError", "clock unavailable"));
+    }
+    json_parse(std::str::from_utf8(&buf[..n as usize]).unwrap_or(""))?
+        .get_attr("now")?
+        .to_float()
 }
 
 fn resolve_index(idx: i64, len: usize) -> Option<usize> {
@@ -2580,7 +2657,17 @@ impl Rt {
         match name {
             "client" | "_client" => Val::obj("Client", vec![]),
             "db" | "_db" => Val::obj("DB", vec![]),
-            "inline" => Val::obj("Inline", vec![("_units", self.inline_units.clone())]),
+            "inline" => {
+                let id = self.ctx.dict_get("bot_id").cloned().unwrap_or(Val::None);
+                Val::obj(
+                    "Inline",
+                    vec![
+                        ("_units", self.inline_units.clone()),
+                        ("bot_id", id.clone()),
+                        ("bot", Val::obj("InlineBot", vec![("id", id)])),
+                    ],
+                )
+            }
             "_me" => {
                 let mut me = self.ctx.dict_get("me").cloned().unwrap_or(Val::None);
                 if !matches!(me, Val::Dict(_) | Val::Obj(_, _)) {
@@ -2826,6 +2913,65 @@ impl Rt {
             Val::Obj(kind, _) => {
                 let kind_str = kind.clone();
                 match kind_str.as_str() {
+                    "TTLCache" => {
+                        let mut items = recv.cache_items()?;
+                        let result = match name {
+                            "get" | "pop" => {
+                                let key = pos
+                                    .first()
+                                    .ok_or_else(|| PyErr::new("TypeError", "missing key"))?;
+                                if let Some(i) = items.iter().position(|(k, _, _)| k.py_eq(key)) {
+                                    let entry = items.remove(i);
+                                    let value = entry.1.clone();
+                                    if name == "get" {
+                                        items.push(entry);
+                                    }
+                                    value
+                                } else if name == "pop" && pos.len() < 2 {
+                                    return Err(PyErr::new("KeyError", key.to_str()));
+                                } else {
+                                    pos.get(1).cloned().unwrap_or(Val::None)
+                                }
+                            }
+                            "clear" => {
+                                items.clear();
+                                Val::None
+                            }
+                            "expire" if pos.is_empty() => Val::None,
+                            "keys" | "values" | "items" => Val::List(
+                                items
+                                    .iter()
+                                    .map(|(k, v, _)| match name {
+                                        "keys" => k.clone(),
+                                        "values" => v.clone(),
+                                        _ => Val::List(vec![k.clone(), v.clone()]),
+                                    })
+                                    .collect(),
+                            ),
+                            _ => {
+                                return Err(PyErr::new(
+                                    "AttributeError",
+                                    format!("TTLCache has no method '{name}'"),
+                                ));
+                            }
+                        };
+                        recv.store_cache(items);
+                        Ok(result)
+                    }
+                    "InlineBot" if name == "get_me" => {
+                        let id = recv.get_attr("id")?;
+                        if !id.truthy() {
+                            return Err(PyErr::new(
+                                "RuntimeError",
+                                "Inline bot requires live mode",
+                            ));
+                        }
+                        Ok(Val::obj("User", vec![("id", id), ("bot", Val::Bool(true))]))
+                    }
+                    "TCPConnector" if name == "close" => {
+                        recv.set_attr("closed", Val::Bool(true));
+                        Ok(Val::None)
+                    }
                     "Message" => self.call_message_method(recv, name, pos, kw),
                     #[cfg(not(rt_no_client))]
                     "Client" => self.call_client_method(name, pos, kw),
@@ -7586,6 +7732,32 @@ impl Rt {
                 };
                 Ok(Val::obj("DateTime", vec![("timestamp", time)]))
             }
+            "cachetools.TTLCache" => {
+                let max = pos
+                    .first()
+                    .or_else(|| kw_get(&kw, "maxsize"))
+                    .ok_or_else(|| PyErr::new("TypeError", "missing maxsize"))?
+                    .to_int()?;
+                let ttl = pos
+                    .get(1)
+                    .or_else(|| kw_get(&kw, "ttl"))
+                    .ok_or_else(|| PyErr::new("TypeError", "missing ttl"))?
+                    .to_float()?;
+                if pos.len() > 2
+                    || kw
+                        .iter()
+                        .any(|(key, _)| !matches!(key.as_str(), "ttl" | "maxsize"))
+                {
+                    return Err(PyErr::new(
+                        "NotImplementedError",
+                        "custom TTLCache parameters",
+                    ));
+                }
+                Ok(Val::obj(
+                    "TTLCache",
+                    vec![("maxsize", Val::Int(max)), ("ttl", Val::Float(ttl))],
+                ))
+            }
             "time.time" => {
                 if let Ok(resp) = self.rpc(Val::dict(vec![(
                     Val::Str("op".into()),
@@ -7613,7 +7785,21 @@ impl Rt {
                 Ok(Val::Float(fallback))
             }
             #[cfg(not(rt_no_http))]
+            "aiohttp.TCPConnector" => {
+                let limit = kw_get(&kw, "limit").cloned().unwrap_or(Val::Int(100));
+                Ok(Val::obj(
+                    "TCPConnector",
+                    vec![("closed", Val::Bool(false)), ("limit", limit)],
+                ))
+            }
+            #[cfg(not(rt_no_http))]
             "aiohttp.ClientSession" | "httpx.Client" | "httpx.AsyncClient" | "requests.Session" => {
+                if kw_get(&kw, "connector")
+                    .and_then(|v| v.dict_get("closed"))
+                    .is_some_and(Val::truthy)
+                {
+                    return Err(PyErr::new("RuntimeError", "Connector is closed"));
+                }
                 let headers = kw_get(&kw, "headers")
                     .cloned()
                     .unwrap_or_else(|| Val::Dict(Vec::new()));
@@ -7923,6 +8109,12 @@ impl Rt {
                     "TempDir",
                     vec![("path", Val::Str(path.clone())), ("name", Val::Str(path))],
                 ))
+            }
+            "logging.basicConfig" => {
+                if let Some(level) = kw_get(&kw, "level") {
+                    self.set_global("__logging_level", level.clone());
+                }
+                Ok(Val::None)
             }
             "logging.getLogger" => {
                 let lname = pos
@@ -8409,6 +8601,7 @@ fn build_message_obj(src: &Val, ctx: &Val, is_reply: bool) -> Val {
             ("video", media_kind("video/")),
             ("audio", media_kind("audio/")),
             ("media", media),
+            ("to_id", peer_id.clone()),
             ("peer_id", peer_id),
             ("chat", chat),
             ("client", Val::obj("Client", vec![])),

@@ -37,6 +37,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut plugins = plugins::Plugins::open(dir.path())?;
         let id = plugins.install(&bytes, &Default::default())?;
         let plugin = &plugins.items[&id];
+        if arg == "--all" && env::args().nth(4).is_none() {
+            let mut handlers = plugin.info.commands.keys().cloned().collect::<Vec<_>>();
+            if plugin.info.watch_mode.is_some() {
+                handlers.push("__watch".into());
+            }
+            for event in &plugin.info.events {
+                handlers.push(
+                    match event.as_str() {
+                        "NewMessage" => "__event_new",
+                        "MessageEdited" => "__event_edit",
+                        "MessageDeleted" => "__event_delete",
+                        "MessageRead" => "__event_read",
+                        "ChatAction" => "__event_action",
+                        "UserUpdate" => "__event_user",
+                        "Raw" => "__event_raw",
+                        _ => continue,
+                    }
+                    .into(),
+                );
+            }
+            for lp in &plugin.info.loops {
+                handlers.push(format!("__loop:{}", lp.name));
+            }
+            for cmd in handlers {
+                for input in ["", "тест 123", "2"] {
+                    let (status, detail) =
+                        match plugin.preview(&cmd, input, &Default::default(), None, 1) {
+                            Err(e) => ("error", e.to_string()),
+                            Ok((text, inline)) => {
+                                if let Some(form) = inline.form {
+                                    match modules::verify_buttons(plugin, form.clone(), &[0]) {
+                                        Ok(s) => ("inline", s),
+                                        Err(e) if e.to_string() == "Нет такой кнопки" => {
+                                            ("form", text)
+                                        }
+                                        Err(e) => ("callback_error", e.to_string()),
+                                    }
+                                } else if text.trim().is_empty() {
+                                    ("empty", text)
+                                } else {
+                                    ("reply", text)
+                                }
+                            }
+                        };
+                    println!(
+                        "{}",
+                        serde_json::json!({"handler":cmd,"input":input,"status":status,"detail":detail.chars().take(240).collect::<String>()})
+                    );
+                }
+            }
+            return Ok(());
+        }
         let mut cmd = env::args()
             .nth(4)
             .or_else(|| plugin.info.commands.keys().next().cloned())
@@ -148,6 +200,13 @@ async fn run(
         }
     };
     runtime.bot = companion.as_ref().map(|bot| bot.peer);
+    plugin_host::set_account(
+        me_id,
+        &owner_name,
+        &username,
+        premium,
+        runtime.bot.and_then(|b| b.id.bare_id()),
+    );
     let links = !premium && settings.ui.exteragram_emoji;
     if let Some(prev) = notice.as_ref() {
         if let Err(e) = modules::Companion::restart_status(

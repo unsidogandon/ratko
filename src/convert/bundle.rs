@@ -21,6 +21,7 @@ const MAX_DEPTH: usize = 5;
 const MOD_OBJ_CLASS: &str = "__PyModObj";
 
 const IGNORED_ROOTS: &[&str] = &[
+    "cachetools",
     "loader",
     "utils",
     "os",
