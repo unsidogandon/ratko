@@ -81,6 +81,7 @@ pub extern "C" fn ratko_run(len: i32) -> i32 {
 
 #[derive(Clone, Debug)]
 pub struct PyErr {
+    pub input_hint: Option<&'static str>,
     pub kind: String,
     pub msg: String,
     origin: Option<(&'static str, usize)>,
@@ -91,10 +92,18 @@ impl PyErr {
     pub fn new(kind: impl Into<String>, msg: impl Into<String>) -> Self {
         Self {
             kind: kind.into(),
+            input_hint: None,
             msg: msg.into(),
             origin: None,
             callers: Vec::new(),
         }
+    }
+
+    pub fn input(mut self, kind: &str, hint: &'static str) -> Self {
+        if self.kind == kind && self.origin.is_none() {
+            self.input_hint = Some(hint);
+        }
+        self
     }
 
     pub fn locate(mut self, function: &'static str, line: usize) -> Self {
@@ -3697,6 +3706,16 @@ impl Rt {
                     .dict_get("user")
                     .or_else(|| resp.dict_get("me"))
                     .unwrap_or(&resp);
+                if pos
+                    .first()
+                    .or_else(|| kw_get(&kw, "input_peer"))
+                    .is_some_and(Val::truthy)
+                {
+                    return Ok(Val::obj(
+                        "InputPeerUser",
+                        vec![("user_id", src.get_attr("id")?)],
+                    ));
+                }
                 Ok(wrap_entity_obj("User", src))
             }
             "iter_messages" => {
@@ -8819,7 +8838,10 @@ fn build_message_obj(src: &Val, ctx: &Val, is_reply: bool) -> Val {
             if is_private { "User" } else { "Chat" }.into(),
             v.clone().into(),
         ),
-        _ => Val::obj("Chat", vec![("id", chat_id.clone()), ("title", chat_title)]),
+        _ => Val::obj(
+            if is_private { "User" } else { "Chat" },
+            vec![("id", chat_id.clone()), ("title", chat_title)],
+        ),
     };
     let sender = match src.dict_get("sender") {
         Some(Val::Dict(fields)) => Val::Obj(
@@ -8873,9 +8895,18 @@ fn build_message_obj(src: &Val, ctx: &Val, is_reply: bool) -> Val {
             ("has_photo", Val::Bool(has_photo)),
             ("photo", photo),
             ("video", media_kind("video/")),
+            (
+                "gif",
+                if src.dict_get("animated").is_some_and(Val::truthy) {
+                    media_kind("")
+                } else {
+                    media_kind("image/gif")
+                },
+            ),
             ("audio", media_kind("audio/")),
             ("media", media),
             ("to_id", peer_id.clone()),
+            ("input_chat", peer_id.clone()),
             ("peer_id", peer_id),
             (
                 "mentioned",

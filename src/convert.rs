@@ -515,6 +515,18 @@ class Sample(loader.Module):
         await utils.answer(message, f"{len(key.hex)}|{len(str(key))}|{self.config['value']}|{'Straße'.casefold()}|{len(msg)>0}")
     async def cfgmenucmd(self,message):
         await self.allmodules.commands["config"](message)
+    async def numbercmd(self,message):
+        args = utils.get_args(message)
+        n = int(args[0])
+        await utils.answer(message,str(n+1))
+    async def caughtcmd(self,message):
+        try:
+            n = int(utils.get_args_raw(message))
+        except ValueError:
+            await utils.answer(message,"custom")
+    async def brokencmd(self,message):
+        data = []
+        await utils.answer(message,data[0])
 "#;
         let dir = tempfile::tempdir().unwrap();
         write_module(dir.path(), &generate(src).unwrap()).unwrap();
@@ -529,6 +541,21 @@ class Sample(loader.Module):
             .preview("compat", "", &Dict::new(), None, 1)
             .unwrap();
         assert_eq!(reply, "32|36|12|strasse|True");
+        let preview = |cmd: &str, args: &str| {
+            plugins.items[&id]
+                .preview(cmd, args, &Dict::new(), None, 1)
+                .map(|v| v.0)
+        };
+        assert!(preview("number", "").unwrap().contains("Недостаточно"));
+        assert!(preview("number", "abc").unwrap().contains("целое число"));
+        assert_eq!(preview("number", "41").unwrap(), "42");
+        assert_eq!(preview("caught", "abc").unwrap(), "custom");
+        assert!(
+            preview("broken", "")
+                .unwrap_err()
+                .to_string()
+                .contains("IndexError")
+        );
         let err = plugins.items[&id]
             .preview("cfgmenu", "", &Dict::new(), None, 1)
             .err()

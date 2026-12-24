@@ -3047,6 +3047,8 @@ fn body_has_yield(body: &[S]) -> bool {
 }
 
 struct FnEmitter<'a, 'b> {
+    input_vars: BTreeSet<String>,
+    reply_vars: BTreeSet<String>,
     ctx: &'b mut TranspileCtx<'a>,
     self_mode: SelfMode,
     imports: BTreeMap<String, String>,
@@ -3071,6 +3073,8 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     fn new(ctx: &'b mut TranspileCtx<'a>, self_mode: SelfMode) -> Self {
         let imports = ctx.imports.clone();
         Self {
+            input_vars: Default::default(),
+            reply_vars: Default::default(),
             ctx,
             self_mode,
             imports,
@@ -3668,7 +3672,7 @@ fn emit_py_main(
     for cmd in &info.commands {
         let mfn = rust_ident("pym_", &cmd.method);
         body.push_str(&format!(
-            "        {:?} => {{\n            {mfn}(rt, vec![__msg], vec![])?;\n        }}\n",
+            "        {:?} => {{\n            if let Err(e)={mfn}(rt, vec![__msg], vec![]) {{ if let Some(hint)=e.input_hint {{ rt.final_output=hint.into(); }} else {{return Err(e);}} }}\n        }}\n",
             cmd.name
         ));
     }
@@ -4982,6 +4986,18 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 let rhs_code = self.emit_expr(&a.value, depth + 1)?;
                 let mut out = format!("    let {rhs_var} = {rhs_code};\n");
                 for (idx, target) in a.targets.iter().enumerate() {
+                    if let Some(key) = ident(target) {
+                        let input = self.command_input(&a.value);
+                        self.input_vars.remove(key);
+                        self.reply_vars.remove(key);
+                        if input {
+                            self.input_vars.insert(key.to_owned());
+                        }
+                        if matches!(a.value.as_ref(),E::Await(w) if matches!(w.value.as_ref(),E::Call(c) if matches!(c.func.as_ref(),E::Attribute(attr) if attr.attr.as_str()=="get_reply_message")))
+                        {
+                            self.reply_vars.insert(key.to_owned());
+                        }
+                    }
                     let src_val = if idx + 1 == a.targets.len() {
                         rhs_var.clone()
                     } else {
@@ -6565,6 +6581,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         let v = self.fresh("obj");
         let base_rs = self.emit_expr(&a.value, depth)?;
+        if ident(&a.value).is_some_and(|n| self.reply_vars.contains(n)) {
+            return Ok(format!(
+                r#"{{let {v}={base_rs}; __py_getattr(rt,&{v},{attr:?}).map_err(|e|if matches!({v},Val::None){{e.input("AttributeError","Отправьте команду в ответ на сообщение.")}}else{{e}})?}}"#
+            ));
+        }
         Ok(format!(
             "{{ let {v} = {base_rs}; __py_getattr(rt, &{v}, {attr:?})? }}"
         ))
@@ -6611,6 +6632,11 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         }
         let kv = self.fresh("k");
         let k_rs = self.emit_expr(&s.slice, depth)?;
+        if self.command_input(&s.value) {
+            return Ok(format!(
+                r#"{{let {v}={base_rs};let {kv}={k_rs};__py_getitem(rt,&{v},&{kv}).map_err(|e|e.input("IndexError","Недостаточно аргументов. Проверьте формат команды в .help."))?}}"#
+            ));
+        }
         Ok(format!(
             "{{ let {v} = {base_rs}; let {kv} = {k_rs}; __py_getitem(rt, &{v}, &{kv})? }}"
         ))
@@ -6684,7 +6710,34 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
         Ok((setup, pos_var, kw_var))
     }
 
+    fn command_input(&self, e: &E) -> bool {
+        match e {
+            E::Name(n) => self.input_vars.contains(n.id.as_str()),
+            E::Subscript(s) => self.command_input(&s.value),
+            E::Call(c) => {
+                matches!(
+                    self.resolve_module_path(&c.func).as_deref(),
+                    Some("utils.get_args" | "utils.get_args_raw" | "utils.get_args_html")
+                ) || matches!(c.func.as_ref(),E::Attribute(a) if matches!(a.attr.as_str(),"strip"|"split"|"rsplit"|"lower"|"upper") && self.command_input(&a.value))
+            }
+            _ => false,
+        }
+    }
+
     fn emit_call(&mut self, c: &ast::ExprCall, depth: usize) -> Result<String, String> {
+        if ident(&c.func) == Some("int")
+            && !self.is_local_var("int")
+            && !self.ctx.top_fns.contains("int")
+            && !self.imports.contains_key("int")
+            && c.args.len() == 1
+            && c.keywords.is_empty()
+            && self.command_input(&c.args[0])
+        {
+            let arg = self.emit_expr(&c.args[0], depth + 1)?;
+            return Ok(format!(
+                r#"{{let value={arg};rt.call_builtin("int",vec![value],vec![]).map_err(|e|e.input("ValueError","Нужно указать целое число. Проверьте формат команды в .help."))?}}"#
+            ));
+        }
         if self
             .resolve_module_path(&c.func)
             .is_some_and(|p| matches!(p.as_str(), "loader.LibraryConfig" | "loader.ModuleConfig"))
