@@ -1674,9 +1674,6 @@ fn check_blocked_call(
         }
         E::Attribute(a) => {
             let attr = a.attr.as_str();
-            if ident(&a.value) == Some("self") && attr == "lookup" {
-                return Err(at(src, call, "вызов `self.lookup` не поддерживается"));
-            }
             if ident(&a.value) == Some("subprocess") {
                 return Err(at(
                     src,
@@ -2553,6 +2550,7 @@ fn process_module_method<'a>(
         *has_init = true;
         extract_config_from_init(f.body(), imports, const_strs, config_values);
     } else if fname == "client_ready" {
+        extract_config_from_init(f.body(), imports, const_strs, config_values);
         let total = f.args().posonlyargs.len() + f.args().args.len();
         *client_ready_params = Some(total.saturating_sub(if is_static { 0 } else { 1 }));
     }
@@ -3364,8 +3362,7 @@ fn emit_helper_class(
                 .get(c_name)
                 .is_some_and(|m| m.methods.contains("__init__"))
         });
-        let mut ctor_body =
-            format!("    let mut __inst = Val::Obj({cls:?}.to_owned(), Vec::new());\n");
+        let mut ctor_body = format!("    let mut __inst = Val::obj({cls:?}, vec![]);\n");
         if let Some(owner) = init_owner {
             let init_fn = rust_ident(&format!("pyc_{owner}_"), "__init__");
             ctor_body.push_str(&format!("    {init_fn}(rt, &mut __inst, pos, kw)?;\n"));
@@ -3508,6 +3505,26 @@ fn emit_py_main(
     }
 
     // Pre-populate standard self attributes
+    if ctx.src.contains("commands")
+        || ctx.src.contains("allmodules")
+        || ctx.src.contains("import_lib")
+    {
+        let entries = info
+            .commands
+            .iter()
+            .map(|cmd| {
+                format!(
+                    "({:?}.to_owned(),Val::Str({:?}.into()))",
+                    cmd.name,
+                    format!("__pym:{}", cmd.method)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        body.push_str(&format!(
+            "    rt.set_self(\"commands\", Val::Dict(vec![{entries}]));\n"
+        ));
+    }
     body.push_str(&format!(
         "    rt.set_self(\"name\", Val::Str({:?}.to_owned()));\n",
         ctx.module_name
@@ -3672,6 +3689,7 @@ fn emit_dispatchers(ctx: &TranspileCtx<'_>, helper_classes: &[HelperClassInfo<'_
     out.push_str(
         "fn __py_call_val(rt: &mut Rt, mut f: Val, pos: Vec<Val>, kw: Vec<(String, Val)>) -> PyRes<Val> {\n",
     );
+    out.push_str("    if matches!(&f,Val::Obj(k,_) if k==\"ModuleBinding\") { let key=pos.first().ok_or_else(||PyErr::new(\"TypeError\",\"missing key\"))?.to_str(); let ns=rt.get_self(\"name\").to_str(); let val=pos.get(1).cloned().unwrap_or(Val::None); if f.get_attr(\"name\")?.to_str()==\"get\" {return rt.db_get(&ns,&key,val)} rt.db_set(&ns,&key,val)?; return Ok(Val::None); }\n");
     out.push_str(
         "    if let Val::Obj(ref k, _) = f {\n\
          \x20       if k == \"Partial\" {\n\
@@ -3717,6 +3735,7 @@ fn emit_dispatchers(ctx: &TranspileCtx<'_>, helper_classes: &[HelperClassInfo<'_
         out.push_str("            _ => {}\n        }\n    }\n");
     }
     out.push_str("    if let Val::Str(ref s) = f {\n");
+    out.push_str("        #[cfg(not(rt_no_inline))]\n        if s==\"__ratko_gallery\" {return py_gallery(rt,pos.first().cloned(),pos.get(1).map(Val::to_int).transpose()?.unwrap_or(1));}\n");
     if !ctx.nested_fns.is_empty() {
         out.push_str("        if let Some(rest) = s.strip_prefix(\"__fn:\") {\n            return match rest {\n");
         for nf in &ctx.nested_fns {
@@ -3805,6 +3824,17 @@ fn emit_dispatchers(ctx: &TranspileCtx<'_>, helper_classes: &[HelperClassInfo<'_
     out.push_str(
         "fn __py_call_method(rt: &mut Rt, recv: &mut Val, name: &str, pos: Vec<Val>, kw: Vec<(String, Val)>) -> PyRes<Val> {\n",
     );
+    out.push_str(r#"
+    #[cfg(not(rt_no_inline))]
+    if name=="gallery" && matches!(recv, Val::Obj(k,_) if k=="Inline") {
+        let source=kw.iter().find(|(k,_)|k=="next_handler").map(|(_,v)|v).or_else(||pos.get(1)).ok_or_else(||PyErr::new("TypeError","gallery requires next_handler"))?;
+        let caption=kw.iter().find(|(k,_)|k=="caption").map(|(_,v)|v).or_else(||pos.get(2));
+        rt.set_self("__gallery_source",source.clone());
+        rt.set_self("__gallery_caption",caption.cloned().unwrap_or(Val::None));
+        rt.set_self("__gallery_history",Val::List(vec![]));
+        return py_gallery(rt,None,0);
+    }
+"#);
     out.push_str("    if name == \"run_in_executor\" && matches!(recv, Val::Obj(k, _) if k == \"EventLoop\") { if pos.len() < 2 { return Err(PyErr::new(\"TypeError\", \"run_in_executor expects (executor, func, *args)\")); } let func = pos[1].clone(); return __py_call_val(rt, func, pos[2..].to_vec(), kw); }\n");
     out.push_str("    if matches!(recv, Val::Obj(k, _) if k == \"Self\") {\n        match name {\n        \"strings\" => return Ok(rt.get_string(&pos.first().map(Val::to_str).unwrap_or_default())),\n");
     for method in &ctx.class_methods {
@@ -3892,10 +3922,13 @@ fn emit_dispatchers(ctx: &TranspileCtx<'_>, helper_classes: &[HelperClassInfo<'_
         }
         out.push_str("                _ => {}\n            }\n        }\n    }\n");
     }
+    out.push_str("    if let Val::Obj(_,_) = recv && let Some(f) = recv.dict_get(name).cloned() && (matches!(&f,Val::Obj(k,_) if k==\"ModuleBinding\" || k==\"Partial\") || matches!(&f,Val::Str(s) if s.starts_with(\"__pym:\") || s.starts_with(\"__pyfn:\") || s.starts_with(\"__fn:\"))) {return __py_call_val(rt,f,pos,kw);}\n");
+    out.push_str("    if name==\"lookup\" && matches!(recv,Val::Obj(_, _)) {return rt.lookup_module(pos.first().map(Val::to_str).unwrap_or_default());}\n");
     out.push_str("    call_stdlib_or_method(rt, recv, name, pos, kw)\n}\n\n");
 
     // 3. __py_getattr
     out.push_str("fn __py_getattr(rt: &mut Rt, v: &Val, name: &str) -> PyRes<Val> {\n");
+    out.push_str("    if let Val::Obj(kind,_) = v { if name==\"__class__\" {return Ok(Val::obj(\"type\",vec![(\"__name__\",Val::Str(kind.clone()))]));} if kind==\"Client\" && matches!(name,\"tg_id\"|\"_tg_id\") {return Ok(rt.get_self(\"_tg_id\"));} }\n");
     out.push_str("    if name == \"hikka_me\" && matches!(v,Val::Obj(k,_) if k==\"Client\") {return Ok(rt.get_self(\"_me\"));}\n");
     out.push_str(
         "    if matches!(v, Val::Obj(k, _) if k == \"Self\") { return Ok(rt.get_self(name)); }\n",
@@ -4178,7 +4211,7 @@ fn emit_function(
 ) -> Result<String, String> {
     let mut em = FnEmitter::new(ctx, self_mode.clone());
     em.trace_lines = true;
-    if matches!(self_mode, SelfMode::Module) && f.name() == "__init__" {
+    if matches!(self_mode, SelfMode::Module) && matches!(f.name(), "__init__" | "client_ready") {
         em.skip_module_config = true;
     }
     if body_has_yield(f.body()) {
@@ -5763,13 +5796,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 {
                     let vbase = rust_ident("v_", base);
                     return Ok(format!(
-                        "    let {kvar} = {k};\n    {vbase}.set_item({kvar}, {rhs})?;\n"
+                        "    let {kvar} = {k};\n    rt.mutate_item(&mut {vbase},{kvar},Some({rhs}))?;\n"
                     ));
                 }
                 let base_var = self.fresh("cont");
                 let load = self.emit_expr(&s.value, depth)?;
                 let mut out = format!(
-                    "    let {kvar} = {k};\n    let mut {base_var} = {load};\n    {base_var}.set_item({kvar}, {rhs})?;\n"
+                    "    let {kvar} = {k};\n    let mut {base_var} = {load};\n    rt.mutate_item(&mut {base_var},{kvar},Some({rhs}))?;\n"
                 );
                 out.push_str(&self.emit_writeback(&s.value, &base_var, depth)?);
                 Ok(out)
@@ -5875,7 +5908,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                  \x20   let mut {cvar} = {cload};\n\
                  \x20   let {lvar} = __py_getitem(rt, &{cvar}, &{kvar})?;\n\
                  \x20   let {res_var} = {op_rs};\n\
-                 \x20   {cvar}.set_item({kvar}, {res_var})?;\n"
+                 \x20   rt.mutate_item(&mut {cvar},{kvar},Some({res_var}))?;\n"
             );
             out.push_str(&self.emit_writeback(&s.value, &cvar, depth)?);
             return Ok(out);
@@ -5930,13 +5963,13 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 {
                     let vbase = rust_ident("v_", base);
                     return Ok(format!(
-                        "    let {kvar} = {kcode};\n    {vbase}.del_item(&{kvar})?;\n"
+                        "    let {kvar} = {kcode};\n    rt.mutate_item(&mut {vbase},{kvar},None)?;\n"
                     ));
                 }
                 let cvar = self.fresh("cont");
                 let cload = self.emit_expr(&s.value, depth)?;
                 let mut out = format!(
-                    "    let {kvar} = {kcode};\n    let mut {cvar} = {cload};\n    {cvar}.del_item(&{kvar})?;\n"
+                    "    let {kvar} = {kcode};\n    let mut {cvar} = {cload};\n    rt.mutate_item(&mut {cvar},{kvar},None)?;\n"
                 );
                 out.push_str(&self.emit_writeback(&s.value, &cvar, depth)?);
                 Ok(out)
@@ -6062,6 +6095,12 @@ fn emit_binop_expr(
 
 fn stdlib_constant_expr(path: &str) -> Option<String> {
     match path {
+        "aiogram.__version__" => Some("Val::Str(\"3.0.0-compat\".into())".into()),
+        "logging.DEBUG" => Some("Val::Int(10)".into()),
+        "logging.INFO" => Some("Val::Int(20)".into()),
+        "logging.WARNING" | "logging.WARN" => Some("Val::Int(30)".into()),
+        "logging.ERROR" => Some("Val::Int(40)".into()),
+        "logging.CRITICAL" | "logging.FATAL" => Some("Val::Int(50)".into()),
         "re.IGNORECASE" | "re.I" => Some("Val::Int(2)".into()),
         "subprocess.PIPE" | "asyncio.subprocess.PIPE" => Some("Val::Int(-1)".into()),
         "subprocess.STDOUT" | "asyncio.subprocess.STDOUT" => Some("Val::Int(-2)".into()),
@@ -6437,6 +6476,9 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
             self.ctx.ref_builtins.insert(name.to_owned());
             return Ok(format!("Val::Str({name:?}.to_owned())"));
         }
+        if matches!(self.self_mode, SelfMode::Module) && matches!(name, "client" | "db") {
+            return Ok(format!("rt.get_self({name:?})"));
+        }
         if KNOWN_STDLIB_ROOTS.contains(&name) {
             return Ok(format!("Val::obj({:?}, vec![])", format!("mod:{name}")));
         }
@@ -6461,6 +6503,12 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             Ok(format!(
                                 "Val::obj(\"type\", vec![(\"__name__\", Val::Str({:?}.to_owned()))])",
                                 self.ctx.module_class_name
+                            ))
+                        } else if matches!(attr, "get" | "set")
+                            && !self.ctx.class_methods.contains(attr)
+                        {
+                            Ok(format!(
+                                "Val::obj(\"ModuleBinding\",vec![(\"name\",Val::Str({attr:?}.into()))])"
                             ))
                         } else if self.ctx.class_properties.contains(attr) {
                             let rfn = rust_ident("pym_", attr);
@@ -6626,6 +6674,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
     }
 
     fn emit_call(&mut self, c: &ast::ExprCall, depth: usize) -> Result<String, String> {
+        if self
+            .resolve_module_path(&c.func)
+            .is_some_and(|p| matches!(p.as_str(), "loader.LibraryConfig" | "loader.ModuleConfig"))
+        {
+            let mut entries = Vec::new();
+            extract_config_args(c, &self.imports, &self.ctx.config_constants, &mut entries);
+            let mut values = Vec::new();
+            for entry in entries {
+                let val = self.emit_expr(entry.default_expr, depth + 1)?;
+                values.push(format!("({:?}.to_owned(),{val})", entry.key));
+            }
+            return Ok(format!("Val::Dict(vec![{}])", values.join(",")));
+        }
         // 1. Logger no-op: logger.info(...) / logging.warning(...)
         if let E::Attribute(a) = c.func.as_ref()
             && let Some(base) = ident(&a.value)
@@ -6782,6 +6843,19 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                             self.emit_call_args(&c.args, &c.keywords, depth)?;
                         return Ok(format!("{{ {setup}{rfn}(rt, {pos_var}, {kw_var})? }}"));
                     }
+                    if mname == "animate" {
+                        let (setup, pos, kw) = self.emit_call_args(&c.args, &c.keywords, depth)?;
+                        return Ok(format!(
+                            "{{ {setup} rt.call_builtin(\"utils.animate\",{pos},{kw})? }}"
+                        ));
+                    }
+                    if mname == "lookup" {
+                        let (setup, pos_var, _) =
+                            self.emit_call_args(&c.args, &c.keywords, depth)?;
+                        return Ok(format!(
+                            "{{ {setup} rt.lookup_module({pos_var}.first().map(Val::to_str).unwrap_or_default())? }}"
+                        ));
+                    }
                     if mname == "import_lib" {
                         let (setup, pos_var, kw_var) =
                             self.emit_call_args(&c.args, &c.keywords, depth)?;
@@ -6897,6 +6971,35 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                     "{{ {setup}py_minmax_key(rt, {pos_var}, {kw_var}, {is_max})? }}"
                 ));
             }
+            if name == "setattr"
+                && let [target, key, value] = c.args.as_slice()
+                && c.keywords.is_empty()
+            {
+                let key_rs = self.emit_expr(key, depth + 1)?;
+                let value_rs = self.emit_expr(value, depth + 1)?;
+                let args = format!("let __key=({key_rs}).to_str(); let __value={value_rs};");
+                if ident(target).is_some_and(|n| self.is_self_ident(n)) {
+                    match self.self_mode {
+                        SelfMode::Module => {
+                            return Ok(format!(
+                                "{{ {args} rt.set_self(&__key,__value); Val::None }}"
+                            ));
+                        }
+                        SelfMode::Instance { .. } => {
+                            return Ok(format!(
+                                "{{ {args} __self.set_attr(&__key,__value); Val::None }}"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let obj = self.fresh("setattr");
+                let load = self.emit_expr(target, depth + 1)?;
+                let wb = self.emit_writeback(target, &obj, depth + 1)?;
+                return Ok(format!(
+                    "{{ let mut {obj}={load}; {args} {obj}.set_attr(&__key,__value); {wb} Val::None }}"
+                ));
+            }
             if matches!(name, "getattr" | "hasattr")
                 && c.args.first().and_then(ident) == Some("self")
                 && matches!(self.self_mode, SelfMode::Module)
@@ -6946,9 +7049,7 @@ impl<'a, 'b> FnEmitter<'a, 'b> {
                 }
                 if c.args.len() == 1 {
                     let obj = self.emit_expr(&c.args[0], depth)?;
-                    return Ok(format!(
-                        "{{ match {obj} {{ Val::Obj(_, f) | Val::Dict(f) => Val::Dict(f), _ => Val::Dict(Vec::new()) }} }}"
-                    ));
+                    return Ok(format!("Val::Dict(({obj}).fields().to_vec())"));
                 }
             }
             if KNOWN_BUILTINS.contains(&name) {
@@ -7815,13 +7916,51 @@ fn py_minmax_key(rt: &mut Rt, pos: Vec<Val>, kw: Vec<(String, Val)>, is_max: boo
     Ok(best_val)
 }
 
+#[cfg(not(rt_no_inline))]
+fn py_gallery(rt:&mut Rt,call:Option<Val>,step:i64)->PyRes<Val>{
+    let source=rt.get_self("__gallery_source");
+    let mut urls=match rt.get_self("__gallery_history"){Val::List(v)=>v,_=>vec![]};
+    let mut index=if call.is_none(){0}else{(rt.get_self("__gallery_index").to_int()?+step.clamp(-1,1)).max(0) as usize};
+    let fixed=matches!(source,Val::List(_));
+    if fixed {
+        urls=source.to_iter()?;
+    } else if index>=urls.len() {
+        let next=__py_call_val(rt,source,vec![],vec![])?;
+        match next {Val::List(v)=>urls.extend(v),Val::Str(s)=>urls.push(Val::Str(s)),_=>{}}
+        if urls.len()>32 {let drop=urls.len()-32;urls.drain(..drop);index=index.saturating_sub(drop);}
+        rt.set_self("__gallery_history",Val::List(urls.clone()));
+    }
+    let url=urls.get(index).ok_or_else(||PyErr::new("IndexError","no gallery item"))?.to_str();
+    if !(url.starts_with("https://")||url.starts_with("http://")) || url.len()>2048 {return Err(PyErr::new("ValueError","invalid gallery URL"));}
+    rt.set_self("__gallery_index",Val::Int(index as i64));
+    let caption=match rt.get_self("__gallery_caption") {
+        Val::Str(s) if s.starts_with("__")=>__py_call_val(rt,Val::Str(s),vec![],vec![])?.to_str(),
+        Val::List(v)=>v.get(index).map(Val::to_str).unwrap_or_default(),
+        Val::None=>String::new(),
+        v=>v.to_str(),
+    };
+    let button=|label:&str,delta:i64|Val::Dict(vec![("text".into(),Val::Str(label.into())),("callback".into(),Val::Str("__ratko_gallery".into())),("args".into(),Val::List(vec![Val::Int(delta)]))]);
+    let mut row=vec![];
+    if index>0{row.push(button("◀", -1));}
+    row.push(Val::Dict(vec![("text".into(),Val::Str("🔗".into())),("url".into(),Val::Str(url.clone()))]));
+    if !fixed||index+1<urls.len(){row.push(button("▶",1));}
+    row.push(Val::Dict(vec![("text".into(),Val::Str("✖".into())),("action".into(),Val::Str("close".into()))]));
+    let escaped=url.replace('&',"&amp;").replace('"',"&quot;").replace('<',"&lt;").replace('>',"&gt;");
+    let text=Val::Str(format!("{caption}\n<a href=\"{escaped}\">📷 {}</a>",index+1));
+    let kw=vec![("reply_markup".into(),Val::List(row))];
+    match call {
+        Some(mut c)=>rt.call_method(&mut c,"edit",vec![text],kw),
+        None=>rt.call_method(&mut rt.get_self("inline"),"form",vec![text],kw)
+    }
+}
+
 fn py_tl_object(value: Val) -> Val {
     match value {
         Val::List(items) => Val::List(items.into_iter().map(py_tl_object).collect()),
         Val::Dict(mut fields) => {
             let kind = fields.iter().position(|(k,_)| k == "_type").map(|i| fields.remove(i).1.to_str());
-            let fields = fields.into_iter().map(|(k,v)| (k,py_tl_object(v))).collect();
-            match kind { Some(k) => Val::Obj(k, fields), None => Val::Dict(fields) }
+            let fields:Vec<_> = fields.into_iter().map(|(k,v)| (k,py_tl_object(v))).collect();
+            match kind { Some(k) => Val::Obj(k, fields.into()), None => Val::Dict(fields) }
         }
         other => other,
     }
@@ -7834,10 +7973,19 @@ fn py_tl_invoke(rt: &mut Rt, pos: Vec<Val>, kw: Vec<(String, Val)>) -> PyRes<Val
     if kind != "TlRequest" || !kw.is_empty() {
         return Err(PyErr::new("TypeError", "invalid Telegram request"));
     }
-    rt.rpc(Val::Dict(fields.clone())).map(py_tl_object)
+    rt.rpc(Val::Dict(fields.as_ref().clone())).map(py_tl_object)
 }
 
 fn py_call_builtin_ext(rt: &mut Rt, name: &str, pos: Vec<Val>, kw: Vec<(String, Val)>) -> PyRes<Val> {
+    if name=="feedparser.parse" {
+        let input=pos.first().ok_or_else(||PyErr::new("TypeError","missing feed"))?;
+        let mut xml=match input { Val::Bytes(bytes)=>String::from_utf8_lossy(bytes).into_owned(),v=>v.to_str() };
+        if xml.starts_with("https://") || xml.starts_with("http://") {
+            let result=rt.rpc(Val::Dict(vec![("op".into(),Val::Str("http".into())),("url".into(),Val::Str(xml))]))?;
+            xml=result.get_attr("text")?.to_str();
+        }
+        return rt.rpc(Val::Dict(vec![("op".into(),Val::Str("feed_parse".into())),("xml".into(),Val::Str(xml))])).map(py_tl_object);
+    }
     #[cfg(any(not(rt_no_tl), not(rt_no_events)))]
     if let Some(path) = tl_api::path(name) {
         #[cfg(not(rt_no_events))]
@@ -7878,7 +8026,7 @@ fn py_call_builtin_ext(rt: &mut Rt, name: &str, pos: Vec<Val>, kw: Vec<(String, 
                 if let Some(kind) = method.strip_prefix("types.") {
                     let kind = kind.rsplit('.').next().unwrap_or(kind);
                     params.push(("_type".into(), Val::Str(kind.to_owned())));
-                    return Ok(Val::Obj(kind.to_owned(), params));
+                    return Ok(Val::Obj(kind.to_owned(), params.into()));
                 }
                 if fields.contains(&"random_id") && !params.iter().any(|(k, v)| k == "random_id" && !matches!(v, Val::None)) {
                     params.retain(|(k, _)| k != "random_id");
@@ -7891,7 +8039,7 @@ fn py_call_builtin_ext(rt: &mut Rt, name: &str, pos: Vec<Val>, kw: Vec<(String, 
                     ("params".into(), Val::Dict(params.clone())),
                 ];
                 request.extend(params);
-                return Ok(Val::Obj("TlRequest".into(), request));
+                return Ok(Val::Obj("TlRequest".into(), request.into()));
             }
         }
     }

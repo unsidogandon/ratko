@@ -27,6 +27,8 @@ ring = "0.17"
 aes = "0.9"
 hmac = "0.13"
 libsql = { version = "0.10", default-features = false, features = ["core"] }
+roxmltree = "0.21.1"
+unicode-segmentation = "1.12"
 
 [profile.dev.package.wasmi]
 opt-level = 3

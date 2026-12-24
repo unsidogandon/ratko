@@ -182,6 +182,15 @@ async fn verify(client: &Client, p: PeerRef, owner: PeerId, bot: Option<PeerId>)
     if !channel(&peer).is_some_and(private) {
         return Err("Форум не приватный".into());
     }
+    verify_members(client, p, owner, bot).await
+}
+
+async fn verify_members(
+    client: &Client,
+    p: PeerRef,
+    owner: PeerId,
+    bot: Option<PeerId>,
+) -> Result<bool> {
     let mut members = client.iter_participants(p);
     let mut found = false;
     let mut invited = false;
@@ -204,12 +213,129 @@ struct ForumTopicsState {
     peer: PeerRef,
     owner: PeerId,
     bot: Option<PeerId>,
+    bot_ref: Option<PeerRef>,
     premium: bool,
     backups: Option<i32>,
     assets: Option<i32>,
 }
 
 static TOPICS: std::sync::Mutex<Option<ForumTopicsState>> = std::sync::Mutex::new(None);
+
+pub(crate) async fn module_channel(
+    client: &Client,
+    req: &Value,
+    can_create: bool,
+) -> Result<Value> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCK.lock().await;
+    let title = req["title"].as_str().unwrap_or("").trim();
+    if title.is_empty()
+        || title.chars().count() > 128
+        || title.eq_ignore_ascii_case(TITLE)
+        || title.eq_ignore_ascii_case("heroku-userbot")
+    {
+        return Err("Недопустимое название канала модуля".into());
+    }
+    let (owner, bot) = {
+        let guard = TOPICS.lock().map_err(|_| "Форум недоступен")?;
+        let state = guard.as_ref().ok_or("Форум ещё не подключён")?;
+        (state.owner, state.bot_ref)
+    };
+    let broadcast = req["channel"] == true;
+    let forum = req["forum"] == true;
+    if broadcast && forum {
+        return Err("Канал не может быть форумом".into());
+    }
+    let matches = |c: &t::Channel| {
+        c.title == title
+            && c.creator
+            && !c.left
+            && c.username.is_none()
+            && c.broadcast == broadcast
+            && c.forum == forum
+            && !c
+                .usernames
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|e::Username::Username(n)| n.active))
+    };
+    let mut dialogs = client.iter_dialogs();
+    let mut found = None;
+    while let Some(d) = dialogs.next().await.map_err(|e| e.to_string())? {
+        if channel(d.peer()).is_some_and(matches) {
+            found = Some(d.peer_ref());
+            break;
+        }
+    }
+    let created = found.is_none();
+    let peer = if let Some(p) = found {
+        p
+    } else {
+        if !can_create {
+            return Err("Создание канала доступно из исходящей команды".into());
+        }
+        let res = client
+            .invoke(&f::channels::CreateChannel {
+                megagroup: !broadcast,
+                forum,
+                broadcast,
+                for_import: false,
+                title: title.into(),
+                about: req["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(255)
+                    .collect(),
+                geo_point: None,
+                address: None,
+                ttl_period: None,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let c = unpack(res)?
+            .0
+            .into_iter()
+            .find_map(|chat| match chat {
+                e::Chat::Channel(c) if matches(&c) => Some(c),
+                _ => None,
+            })
+            .ok_or("Не найден приватный канал")?;
+        PeerRef {
+            id: PeerId::channel(c.id).ok_or("ID канала")?,
+            auth: PeerAuth::from_hash(c.access_hash.ok_or("Нет доступа к каналу")?),
+        }
+    };
+    let bot_id = bot.map(|p| p.id);
+    let invited = verify_members(client, peer, owner, bot_id).await?;
+    let id = peer.id.bare_id().ok_or("ID канала")?;
+    if req["invite_bot"] == true && !invited {
+        if !can_create {
+            return Err("Приглашение бота доступно из исходящей команды".into());
+        }
+        let e::InputPeer::User(u) = bot.ok_or("Нет inline-бота")?.into() else {
+            return Err("Нет бота".into());
+        };
+        client
+            .invoke(&f::channels::InviteToChannel {
+                channel: e::InputChannel::Channel(t::InputChannel {
+                    channel_id: id,
+                    access_hash: peer.auth.hash(),
+                }),
+                users: vec![e::InputUser::User(t::InputUser {
+                    user_id: u.user_id,
+                    access_hash: u.access_hash,
+                })],
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if !verify_members(client, peer, owner, bot_id).await? {
+            return Err("Бот не добавлен".into());
+        }
+    }
+    Ok(
+        json!({"id":id,"title":title,"created":created,"forum":forum,"broadcast":broadcast,"megagroup":!broadcast}),
+    )
+}
 
 pub async fn backup(client: &Client) -> Option<(PeerRef, i32)> {
     let (p, owner, bot, premium, existing) = {
@@ -458,6 +584,7 @@ async fn forward(
             peer: p,
             owner,
             bot: bot_id,
+            bot_ref: bot,
             premium,
             backups: backups_id,
             assets: assets_id,

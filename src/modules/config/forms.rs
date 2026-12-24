@@ -64,7 +64,7 @@ fn layout(data: &Value, revision: u32) -> Result<(Page, Vec<&Value>)> {
                 buttons.push(Button::url(label, url));
             } else {
                 let valid = key["callback"].as_str().is_some_and(|name| {
-                    ["__pym:", "__fn:", "__pyfn:", "__pycs:"]
+                    name=="__ratko_gallery" || ["__pym:", "__fn:", "__pyfn:", "__pycs:"]
                         .iter()
                         .any(|p| name.starts_with(p))
                 });

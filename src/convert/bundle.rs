@@ -21,6 +21,8 @@ const MAX_DEPTH: usize = 5;
 const MOD_OBJ_CLASS: &str = "__PyModObj";
 
 const IGNORED_ROOTS: &[&str] = &[
+    "grapheme",
+    "feedparser",
     "aiosqlite",
     "cloudscraper",
     "cachetools",
@@ -247,7 +249,7 @@ pub(super) fn resolve_suite(mut suite: Vec<S>, pylibs_dir: &Path) -> Vec<S> {
             ""
         };
         let code = format!(
-            "async def {factory}(owner):\n    instance = {ctor}()\n    instance.client = owner.client\n    instance._client = owner.client\n    instance.db = owner.db\n    instance._db = owner.db\n    instance.inline = owner.inline\n{setup}    return instance\n"
+            "async def {factory}(owner):\n    instance = {ctor}()\n    instance.client = owner.client\n    instance._client = owner.client\n    instance.db = owner.db\n    instance._db = owner.db\n    instance.inline = owner.inline\n    instance.allmodules = owner.allmodules\n{setup}    return instance\n"
         );
         let Ok(stmts) = ast::Suite::parse(&code, "factory.py") else {
             return;
@@ -280,7 +282,15 @@ pub(super) fn resolve_suite(mut suite: Vec<S>, pylibs_dir: &Path) -> Vec<S> {
     };
     let empty_shadowed = BTreeSet::new();
 
-    for (idx, body) in bodies.into_iter().enumerate() {
+    for (idx, mut body) in bodies.into_iter().enumerate() {
+        if factories.contains_key(&idx) {
+            // Classes inside an imported library are helpers, not additional entry points.
+            for stmt in &mut body {
+                if let S::ClassDef(c) = stmt {
+                    c.bases.retain(|base| !matches!(base,E::Attribute(a) if a.attr.as_str()=="Module" && matches!(&*a.value,E::Name(n) if n.id.as_str()=="loader")));
+                }
+            }
+        }
         let m = &view.modules[idx];
         let lib = LibCtx {
             idx,

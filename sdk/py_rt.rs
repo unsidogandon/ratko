@@ -136,12 +136,28 @@ pub enum Val {
     Bytes(Vec<u8>),
     List(Vec<Val>),
     Dict(Vec<(String, Val)>),
-    Obj(String, Vec<(String, Val)>),
+    // Shared snapshots avoid recursively cloning every child on attribute reads.
+    Obj(String, std::rc::Rc<Vec<(String, Val)>>),
 }
 
 impl Val {
+    pub fn fields(&self) -> &[(String, Val)] {
+        match self {
+            Val::Obj(_, fields) => fields,
+            Val::Dict(fields) => fields,
+            _ => &[],
+        }
+    }
+    fn fields_mut(&mut self) -> Option<&mut Vec<(String, Val)>> {
+        match self {
+            Val::Obj(_, fields) => Some(std::rc::Rc::make_mut(fields)),
+            Val::Dict(fields) => Some(fields),
+            _ => None,
+        }
+    }
     pub fn truthy(&self) -> bool {
         match self {
+            Val::Obj(k, _) if k == "DbPointer" => self.dict_get("value").is_some_and(Val::truthy),
             Val::Obj(k, _) if k == "TTLCache" => self.py_len().unwrap_or(0) != 0,
             Val::None => false,
             Val::Bool(b) => *b,
@@ -323,6 +339,17 @@ impl Val {
     }
 
     pub fn py_cmp(&self, other: &Val) -> PyRes<Ordering> {
+        if let (Val::Obj(a, _), Val::Obj(b, _)) = (self, other)
+            && a == b
+            && matches!(a.as_str(), "DateTime" | "TimeDelta")
+        {
+            let key = if a == "DateTime" {
+                "timestamp"
+            } else {
+                "total_secs"
+            };
+            return self.get_attr(key)?.py_cmp(&other.get_attr(key)?);
+        }
         if let (Val::Int(n), Val::Float(f)) | (Val::Float(f), Val::Int(n)) = (self, other) {
             let ord = cmp_int_float(*n, *f)
                 .ok_or_else(|| PyErr::new("ValueError", "cannot compare NaN"))?;
@@ -393,7 +420,11 @@ impl Val {
                         .dict_get("total_secs")
                         .and_then(|v| v.to_float().ok())
                         .unwrap_or(0.0);
-                Ok(Val::obj("DateTime", vec![("timestamp", Val::Float(ts))]))
+                crate::ext_make_datetime_from_ts(
+                    ts,
+                    self.dict_get("tzinfo").cloned().unwrap_or(Val::None),
+                    self.dict_get("_is_date").is_some_and(Val::truthy),
+                )
             }
             (Val::Obj(ka, _), Val::Obj(kb, _)) if ka == "TimeDelta" && kb == "TimeDelta" => {
                 let total = self
@@ -440,7 +471,16 @@ impl Val {
                         .dict_get("total_secs")
                         .and_then(|v| v.to_float().ok())
                         .unwrap_or(0.0);
-                Ok(Val::obj("DateTime", vec![("timestamp", Val::Float(ts))]))
+                crate::ext_make_datetime_from_ts(
+                    ts,
+                    self.dict_get("tzinfo").cloned().unwrap_or(Val::None),
+                    self.dict_get("_is_date").is_some_and(Val::truthy),
+                )
+            }
+            (Val::Obj(a, _), Val::Obj(b, _)) if a == "TimeDelta" && b == "TimeDelta" => {
+                let seconds = self.get_attr("total_secs")?.to_float()?
+                    - other.get_attr("total_secs")?.to_float()?;
+                crate::ext_timedelta_ctor(vec![], vec![("seconds".into(), Val::Float(seconds))])
             }
             (Val::Obj(ka, _), Val::Obj(kb, _)) if ka == "DateTime" && kb == "DateTime" => {
                 let total = self
@@ -636,6 +676,9 @@ impl Val {
 
     pub fn py_contains(&self, item: &Val) -> bool {
         match self {
+            Val::Obj(k, _) if k == "DbPointer" => {
+                self.dict_get("value").is_some_and(|v| v.py_contains(item))
+            }
             Val::Obj(k, _) if k == "TTLCache" => self.get_item(item).is_ok(),
             Val::Str(s) => match item {
                 Val::Str(sub) => s.contains(sub.as_str()),
@@ -650,7 +693,8 @@ impl Val {
                 _ => false,
             },
             Val::List(v) => v.iter().any(|x| x.py_eq(item)),
-            Val::Dict(m) | Val::Obj(_, m) => {
+            Val::Dict(_) | Val::Obj(_, _) => {
+                let m = self.fields();
                 let k = item.to_str();
                 m.iter().any(|(mk, _)| mk == &k)
             }
@@ -660,17 +704,19 @@ impl Val {
 
     pub fn py_len(&self) -> PyRes<i64> {
         match self {
+            Val::Obj(k, _) if k == "DbPointer" => self.get_attr("value")?.py_len(),
             Val::Obj(k, _) if k == "TTLCache" => Ok(self.cache_items()?.len() as i64),
             Val::Str(s) => Ok(s.chars().count() as i64),
             Val::Bytes(b) => Ok(b.len() as i64),
             Val::List(v) => Ok(v.len() as i64),
-            Val::Dict(m) | Val::Obj(_, m) => Ok(m.len() as i64),
+            Val::Dict(_) | Val::Obj(_, _) => Ok(self.fields().len() as i64),
             _ => Err(PyErr::new("TypeError", "object has no len()")),
         }
     }
 
     pub fn get_item(&self, key: &Val) -> PyRes<Val> {
         match self {
+            Val::Obj(k, _) if k == "DbPointer" => self.get_attr("value")?.get_item(key),
             Val::Obj(k, _) if k == "TTLCache" => self
                 .cache_items()?
                 .into_iter()
@@ -708,7 +754,8 @@ impl Val {
                     .map(|(_, v)| v.clone())
                     .ok_or_else(|| PyErr::new("KeyError", ks))
             }
-            Val::Dict(m) | Val::Obj(_, m) => {
+            Val::Dict(_) | Val::Obj(_, _) => {
+                let m = self.fields();
                 let k = key.to_str();
                 m.iter()
                     .find(|(mk, _)| mk == &k)
@@ -820,7 +867,8 @@ impl Val {
                 v.remove(i);
                 Ok(())
             }
-            Val::Dict(m) | Val::Obj(_, m) => {
+            Val::Dict(_) | Val::Obj(_, _) => {
+                let m = self.fields_mut().unwrap();
                 let k = key.to_str();
                 if let Some(pos) = m.iter().position(|(mk, _)| mk == &k) {
                     m.remove(pos);
@@ -923,6 +971,7 @@ impl Val {
 
     pub fn to_iter(&self) -> PyRes<Vec<Val>> {
         match self {
+            Val::Obj(k, _) if k == "DbPointer" => self.get_attr("value")?.to_iter(),
             Val::Obj(k, _) if k == "TTLCache" => {
                 Ok(self.cache_items()?.into_iter().map(|(k, _, _)| k).collect())
             }
@@ -1007,7 +1056,7 @@ impl Val {
     }
 
     pub fn set_attr(&mut self, name: &str, val: Val) {
-        if let Val::Obj(_, fields) | Val::Dict(fields) = self {
+        if let Some(fields) = self.fields_mut() {
             if let Some((_, v)) = fields.iter_mut().find(|(k, _)| k == name) {
                 *v = val;
             } else {
@@ -1018,7 +1067,7 @@ impl Val {
 
     pub fn has_attr(&self, name: &str) -> bool {
         match self {
-            Val::Obj(_, fields) | Val::Dict(fields) => fields.iter().any(|(k, _)| k == name),
+            Val::Obj(_, _) | Val::Dict(_) => self.fields().iter().any(|(k, _)| k == name),
             _ => false,
         }
     }
@@ -1026,7 +1075,7 @@ impl Val {
     pub fn obj(kind: &str, fields: Vec<(&str, Val)>) -> Val {
         Val::Obj(
             kind.to_owned(),
-            fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            std::rc::Rc::new(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
         )
     }
 
@@ -1040,13 +1089,15 @@ impl Val {
 
     pub fn dict_get(&self, key: &str) -> Option<&Val> {
         match self {
-            Val::Dict(m) | Val::Obj(_, m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Val::Dict(_) | Val::Obj(_, _) => {
+                self.fields().iter().find(|(k, _)| k == key).map(|(_, v)| v)
+            }
             _ => None,
         }
     }
 
     pub fn dict_set(&mut self, key: String, val: Val) {
-        if let Val::Dict(m) | Val::Obj(_, m) = self {
+        if let Some(m) = self.fields_mut() {
             if let Some((_, v)) = m.iter_mut().find(|(k, _)| k == &key) {
                 *v = val;
             } else {
@@ -1889,7 +1940,8 @@ fn json_write(v: &Val, out: &mut String) {
             }
             out.push(']');
         }
-        Val::Dict(entries) | Val::Obj(_, entries) => {
+        Val::Dict(_) | Val::Obj(_, _) => {
+            let entries = v.fields();
             out.push('{');
             for (i, (k, val)) in entries.iter().enumerate() {
                 if i > 0 {
@@ -2306,8 +2358,8 @@ fn url_encode_component(s: &str) -> String {
 fn encode_query_pairs(dict: &Val) -> String {
     let mut pairs = Vec::new();
     match dict {
-        Val::Dict(m) | Val::Obj(_, m) => {
-            for (k, v) in m {
+        Val::Dict(_) | Val::Obj(_, _) => {
+            for (k, v) in dict.fields() {
                 if !matches!(v, Val::None) {
                     pairs.push(format!(
                         "{}={}",
@@ -2655,6 +2707,10 @@ impl Rt {
             return v.clone();
         }
         match name {
+            "allmodules" => Val::obj(
+                "ModuleRegistry",
+                vec![("commands", self.get_self("commands"))],
+            ),
             "client" | "_client" => Val::obj("Client", vec![]),
             "db" | "_db" => Val::obj("DB", vec![]),
             "inline" => {
@@ -2715,6 +2771,39 @@ impl Rt {
         }
     }
 
+    pub fn mutate_item(&mut self, target: &mut Val, key: Val, value: Option<Val>) -> PyRes<()> {
+        if matches!(target,Val::Obj(kind,_) if kind=="DbPointer") {
+            let ns = target.get_attr("ns")?.to_str();
+            let field = target.get_attr("key")?.to_str();
+            let mut data = self.db_get(&ns, &field, target.get_attr("value")?)?;
+            if let Some(v) = value {
+                data.set_item(key, v)?;
+            } else {
+                data.del_item(&key)?;
+            }
+            self.db_set(&ns, &field, data.clone())?;
+            target.set_attr("value", data);
+            return Ok(());
+        }
+        if let Some(v) = value {
+            target.set_item(key, v)
+        } else {
+            target.del_item(&key)
+        }
+    }
+    pub fn lookup_module(&mut self, name: String) -> PyRes<Val> {
+        if !name.is_empty() && self.get_self("name").to_str().eq_ignore_ascii_case(&name) {
+            return Ok(Val::obj("Self", vec![]));
+        }
+        let data = self.rpc(Val::dict(vec![
+            (Val::Str("op".into()), Val::Str("lookup".into())),
+            (Val::Str("name".into()), Val::Str(name)),
+        ]))?;
+        match data {
+            Val::Dict(items) => Ok(Val::Obj("ModuleInfo".into(), items.into())),
+            _ => Ok(Val::None),
+        }
+    }
     pub fn set_self(&mut self, name: &str, v: Val) {
         if let Some((_, slot)) = self.self_attrs.iter_mut().find(|(k, _)| k == name) {
             *slot = v;
@@ -2913,6 +3002,29 @@ impl Rt {
             Val::Obj(kind, _) => {
                 let kind_str = kind.clone();
                 match kind_str.as_str() {
+                    "ModuleRegistry" if name == "log" => {
+                        let text = pos.first().map(Val::to_str).unwrap_or_default();
+                        self.rpc(Val::Dict(vec![
+                            ("op".into(), Val::Str("module_log".into())),
+                            ("text".into(), Val::Str(text)),
+                        ]))?;
+                        Ok(Val::None)
+                    }
+                    "DbPointer" => {
+                        let ns = recv.get_attr("ns")?.to_str();
+                        let key = recv.get_attr("key")?.to_str();
+                        let mut value = self.db_get(&ns, &key, recv.get_attr("value")?)?;
+                        if !matches!(value, Val::List(_) | Val::Dict(_)) {
+                            return Err(PyErr::new("TypeError", "pointer needs a list or dict"));
+                        }
+                        let original = value.clone();
+                        let result = self.call_method(&mut value, name, pos, kw)?;
+                        if !value.py_eq(&original) {
+                            self.db_set(&ns, &key, value.clone())?;
+                        }
+                        recv.set_attr("value", value);
+                        Ok(result)
+                    }
                     "TTLCache" => {
                         let mut items = recv.cache_items()?;
                         let result = match name {
@@ -3253,6 +3365,18 @@ impl Rt {
                         )),
                     },
                     "Logger" => match name {
+                        "setLevel" => {
+                            let level = pos
+                                .first()
+                                .ok_or_else(|| PyErr::new("TypeError", "missing level"))?
+                                .clone();
+                            recv.set_attr("level", level);
+                            Ok(Val::None)
+                        }
+                        "getEffectiveLevel" => Ok(recv
+                            .dict_get("level")
+                            .cloned()
+                            .unwrap_or_else(|| self.get_global("__logging_level"))),
                         "debug" | "info" | "warning" | "warn" | "error" | "exception"
                         | "critical" | "log" => Ok(Val::None),
                         _ => Err(PyErr::new(
@@ -3936,6 +4060,28 @@ impl Rt {
     #[cfg(not(rt_no_db))]
     fn call_db_method(&mut self, name: &str, pos: Vec<Val>, kw: Vec<(String, Val)>) -> PyRes<Val> {
         match name {
+            "setdefault" => {
+                let (ns, key, default) = match pos.as_slice() {
+                    [ns, key, value] => (ns.to_str(), key.to_str(), value.clone()),
+                    [ns, ..] => (
+                        ns.to_str(),
+                        String::new(),
+                        pos.get(1).cloned().unwrap_or(Val::None),
+                    ),
+                    _ => return Err(PyErr::new("TypeError", "setdefault needs a namespace")),
+                };
+                let response = self.rpc(Val::Dict(vec![
+                    ("op".into(), Val::Str("db_get".into())),
+                    ("ns".into(), Val::Str(ns.clone())),
+                    ("key".into(), Val::Str(key.clone())),
+                ]))?;
+                if response.dict_get("found").is_some_and(Val::truthy) {
+                    Ok(response.dict_get("value").cloned().unwrap_or(Val::None))
+                } else {
+                    self.db_set(&ns, &key, default.clone())?;
+                    Ok(default)
+                }
+            }
             "get" => {
                 let ns = pos.first().map(Val::to_str).unwrap_or_default();
                 let key = pos.get(1).map(Val::to_str).unwrap_or_default();
@@ -4936,7 +5082,7 @@ impl Rt {
                         if use_row && !cols.is_empty() {
                             let pairs: Vec<(String, Val)> =
                                 cols.iter().cloned().zip(unpacked).collect();
-                            Val::Obj("SqliteRow".into(), pairs)
+                            Val::Obj("SqliteRow".into(), pairs.into())
                         } else {
                             Val::List(unpacked)
                         }
@@ -5915,7 +6061,7 @@ impl Rt {
             }
         }
         kw.push(("kind".into(), Val::Str(kind.into())));
-        Ok(Val::Obj("EventBuilder".into(), kw))
+        Ok(Val::Obj("EventBuilder".into(), kw.into()))
     }
 
     #[cfg(not(rt_no_events))]
@@ -6445,8 +6591,8 @@ impl Rt {
                 let mut d = Val::Dict(Vec::new());
                 if let Some(first) = pos.first() {
                     match first {
-                        Val::Dict(m) | Val::Obj(_, m) => {
-                            for (k, v) in m {
+                        Val::Dict(_) | Val::Obj(_, _) => {
+                            for (k, v) in first.fields() {
                                 d.dict_set(k.clone(), v.clone());
                             }
                         }
@@ -6548,6 +6694,13 @@ impl Rt {
                 Ok(acc)
             }
             "abs" => match pos.first() {
+                Some(v @ Val::Obj(k, _)) if k == "TimeDelta" => crate::ext_timedelta_ctor(
+                    vec![],
+                    vec![(
+                        "seconds".into(),
+                        Val::Float(v.get_attr("total_secs")?.to_float()?.abs()),
+                    )],
+                ),
                 Some(Val::Int(n)) => n
                     .checked_abs()
                     .map(Val::Int)
@@ -6768,6 +6921,41 @@ impl Rt {
                     .map(Val::truthy)
                     .unwrap_or(true);
                 Ok(Val::Str(escape_html(&s, quote)))
+            }
+            "utils.animate" => {
+                let mut message = pos
+                    .first()
+                    .or_else(|| kw_get(&kw, "message"))
+                    .cloned()
+                    .unwrap_or_else(|| self.make_message());
+                let frames = pos
+                    .get(1)
+                    .or_else(|| kw_get(&kw, "frames"))
+                    .ok_or_else(|| PyErr::new("TypeError", "missing frames"))?
+                    .to_iter()?;
+                let delay = pos
+                    .get(2)
+                    .or_else(|| kw_get(&kw, "interval"))
+                    .map(Val::to_float)
+                    .transpose()?
+                    .unwrap_or(0.5)
+                    .clamp(0.3, 30.0);
+                if frames.len() > 200 || frames.len().saturating_sub(1) as f64 * delay > 60.0 {
+                    return Err(PyErr::new(
+                        "ValueError",
+                        "animation exceeds command duration",
+                    ));
+                }
+                for (i, frame) in frames.into_iter().enumerate() {
+                    if i > 0 {
+                        self.rpc(Val::Dict(vec![
+                            ("op".into(), Val::Str("sleep".into())),
+                            ("ms".into(), Val::Int((delay * 1000.0) as i64)),
+                        ]))?;
+                    }
+                    message = self.call_builtin("utils.answer", vec![message, frame], vec![])?;
+                }
+                Ok(message)
             }
             "utils.answer" => {
                 let msg = pos.first();
@@ -8558,7 +8746,10 @@ fn build_message_obj(src: &Val, ctx: &Val, is_reply: bool) -> Val {
         .cloned()
         .unwrap_or_else(|| Val::Str(String::new()));
     let chat = match src.dict_get("chat") {
-        Some(Val::Dict(v)) => Val::Obj(if is_private { "User" } else { "Chat" }.into(), v.clone()),
+        Some(Val::Dict(v)) => Val::Obj(
+            if is_private { "User" } else { "Chat" }.into(),
+            v.clone().into(),
+        ),
         _ => Val::obj("Chat", vec![("id", chat_id.clone()), ("title", chat_title)]),
     };
     let sender = match src.dict_get("sender") {
@@ -8569,7 +8760,7 @@ fn build_message_obj(src: &Val, ctx: &Val, is_reply: bool) -> Val {
                 "User"
             }
             .into(),
-            fields.clone(),
+            fields.clone().into(),
         ),
         _ => Val::None,
     };
@@ -8617,6 +8808,22 @@ fn build_message_obj(src: &Val, ctx: &Val, is_reply: bool) -> Val {
             ("media", media),
             ("to_id", peer_id.clone()),
             ("peer_id", peer_id),
+            (
+                "mentioned",
+                src.dict_get("mentioned")
+                    .cloned()
+                    .unwrap_or(Val::Bool(false)),
+            ),
+            (
+                "silent",
+                src.dict_get("silent").cloned().unwrap_or(Val::Bool(false)),
+            ),
+            (
+                "entities",
+                src.dict_get("entities")
+                    .cloned()
+                    .unwrap_or_else(|| Val::List(vec![])),
+            ),
             ("chat", chat),
             ("client", Val::obj("Client", vec![])),
             ("file", file.clone()),
@@ -8629,7 +8836,7 @@ fn build_message_obj(src: &Val, ctx: &Val, is_reply: bool) -> Val {
 
 fn wrap_entity_obj(kind: &str, src: &Val) -> Val {
     let mut fields = match src {
-        Val::Dict(m) | Val::Obj(_, m) => m.clone(),
+        Val::Dict(_) | Val::Obj(_, _) => src.fields().to_vec(),
         _ => Vec::new(),
     };
     let ensure = |fields: &mut Vec<(String, Val)>, k: &str, def: Val| {
@@ -8645,7 +8852,7 @@ fn wrap_entity_obj(kind: &str, src: &Val) -> Val {
     } else {
         ensure(&mut fields, "title", Val::Str(String::new()));
     }
-    Val::Obj(kind.to_owned(), fields)
+    Val::Obj(kind.to_owned(), fields.into())
 }
 
 fn extract_entity_id(v: &Val) -> Val {
@@ -8937,7 +9144,7 @@ fn build_http_response(resp: &Val) -> Val {
     } else {
         fields.push(("text".to_owned(), Val::Str(String::new())));
     }
-    Val::Obj("HttpResponse".to_owned(), fields)
+    Val::Obj("HttpResponse".to_owned(), fields.into())
 }
 
 #[cfg(not(rt_no_http))]
@@ -9201,7 +9408,7 @@ fn unpack_inline(v: &Val) -> Val {
         Val::Dict(items) => Val::Dict(fields(items)),
         Val::List(pair) => match pair.as_slice() {
             [Val::Str(tag), Val::List(items)] if tag == "obj" => match items.as_slice() {
-                [Val::Str(kind), Val::Dict(attrs)] => Val::Obj(kind.clone(), fields(attrs)),
+                [Val::Str(kind), Val::Dict(attrs)] => Val::Obj(kind.clone(), fields(attrs).into()),
                 _ => Val::None,
             },
             [Val::Str(tag), Val::List(items)] if tag == "bytes" => Val::Bytes(
@@ -10047,8 +10254,8 @@ fn call_dict_method(
             };
             if let Some(first) = pos.first() {
                 match first {
-                    Val::Dict(other) | Val::Obj(_, other) => {
-                        for (k, v) in other {
+                    Val::Dict(_) | Val::Obj(_, _) => {
+                        for (k, v) in first.fields() {
                             set_entry(k.clone(), v.clone());
                         }
                     }

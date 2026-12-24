@@ -1,5 +1,6 @@
 #[path = "../sdk/py_rt.rs"]
 mod py_rt;
+include!("common/runtime.rs");
 
 use py_rt::Val::{self, Bool, Bytes, Float, Int, List, Str};
 use std::cmp::Ordering::{Greater, Less};

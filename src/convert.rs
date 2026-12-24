@@ -459,6 +459,60 @@ class ExtrasDemo(loader.Module):
 
     #[tokio::test]
     #[ignore = "requires rustc with wasm32-unknown-unknown"]
+    async fn handlers_registry_and_db_roundtrip() {
+        let src = r#"
+from .. import loader, utils
+from ..pointers import PointerDict
+from datetime import datetime, timedelta
+import feedparser
+import grapheme
+class Storage:
+    def __init__(self, read, write):
+        self.read = read
+        self.write = write
+    def test(self):
+        self.write("count", 42)
+        return self.read("count", 0)
+class Sample(loader.Module):
+    strings = {"name":"Sample"}
+    async def client_ready(self, client, db):
+        self.config = loader.ModuleConfig("value", 7, "Value")
+        self.storage = Storage(self.get, self.set)
+        setattr(self, "items", PointerDict(db, module="sample", key="items", default={}))
+    async def sanitycmd(self, message):
+        self.items["key"] = "value"
+        copy = PointerDict(self.db, module="sample", key="items", default={})
+        dt = datetime(2024,2,29) + timedelta(days=1)
+        diff = abs(datetime(2024,2,27) - dt)
+        rss = feedparser.parse("<rss><channel><item><title>a &amp; b</title></item></channel></rss>")
+        name = self.lookup("Loader").name
+        await utils.answer(message, f"{self.storage.test()}|{copy['key']}|{dt.month}|{diff.days}|{rss.entries[0].title}|{name}|{self.config['value']}")
+    async def gallerycmd(self,message):
+        await self.inline.gallery(message,["https://example.org/a","https://example.org/b"],caption=["start",grapheme.slice("🇷🇺abc",0,1)])
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        write_module(dir.path(), &generate(src).unwrap()).unwrap();
+        let (bytes, _) = compile(dir.path()).await.unwrap();
+        let mut plugins = crate::plugins::Plugins::open(&dir.path().join("installed")).unwrap();
+        let id = plugins.install(&bytes, &Dict::new()).unwrap();
+        let (reply, _) = plugins.items[&id]
+            .preview("sanity", "", &Dict::new(), None, 1)
+            .unwrap();
+        assert_eq!(reply, "42|value|3|3|a & b|loader|7");
+        let (_, inline) = plugins.items[&id]
+            .preview("gallery", "", &Dict::new(), None, 1)
+            .unwrap();
+        let summary =
+            crate::modules::verify_buttons(&plugins.items[&id], inline.form.unwrap(), &[0, 0, 1])
+                .unwrap();
+        assert!(
+            summary.contains("🇷🇺") && summary.contains("start") && summary.contains("closed"),
+            "{summary}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires rustc with wasm32-unknown-unknown"]
     async fn ordered_config_and_async_sqlite_roundtrip() {
         let src = r#"
 from .. import loader, utils

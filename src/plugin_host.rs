@@ -37,6 +37,8 @@ pub(crate) use tl_catalog::count as catalog_count;
 const MAX_HTTP_BODY: usize = 4 * 1024 * 1024;
 const MAX_MEDIA_BYTES: usize = 20 * 1024 * 1024;
 const MAX_DB_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) static STARTED: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
 
 #[derive(Clone)]
 pub struct ReplyInfo {
@@ -90,6 +92,8 @@ pub struct HostState {
     pub plugin_id: String,
     pub plugin_name: String,
     pub db_dir: PathBuf,
+    pub(crate) preview_db: serde_json::Map<String, Value>,
+    pub(crate) asset_requested: bool,
     pub cmd: String,
     pub args: String,
     pub me_id: i64,
@@ -126,6 +130,8 @@ impl HostState {
             plugin_id: String::new(),
             plugin_name: String::new(),
             db_dir: PathBuf::new(),
+            preview_db: Default::default(),
+            asset_requested: false,
             cmd: String::new(),
             args: String::new(),
             me_id: 0,
@@ -171,6 +177,56 @@ impl HostState {
             Err(e) => return json!({"error": format!("Invalid JSON: {e}")}).to_string(),
         };
         let op = req["op"].as_str().unwrap_or("");
+        if op == "module_log" && self.mode != HostMode::Manifest {
+            if self.mode == HostMode::Live {
+                let text = req["text"].as_str().unwrap_or("");
+                let line: String = text.chars().filter(|c| !c.is_control()).take(512).collect();
+                eprintln!("[{}] {}", self.plugin_id, crate::runtime::redact_log(&line));
+            }
+            return "{\"ok\":true}".into();
+        }
+        if self.mode == HostMode::Offline && self.me_id != 0 && op == "cfg_set" {
+            return self.op_cfg_set(&req).to_string();
+        }
+        if self.mode == HostMode::Offline && self.me_id != 0 && op == "sleep" {
+            let ms = req["ms"].as_u64().unwrap_or(0);
+            if ms > 30_000 || ms + self.slept_ms > 60_000 {
+                return json!({"error":"Preview sleep limit exceeded"}).to_string();
+            }
+            self.slept_ms += ms;
+            return "{\"ok\":true}".into();
+        }
+        if self.mode == HostMode::Offline && self.me_id != 0 && matches!(op, "db_get" | "db_set") {
+            // Preview data is scoped to a single execution, never the user's module DB.
+            let key = format!(
+                "{}:{}",
+                req["ns"].as_str().unwrap_or("_"),
+                req["key"].as_str().unwrap_or("")
+            );
+            if op == "db_get" {
+                return json!({"found":self.preview_db.contains_key(&key),"value":self.preview_db.get(&key)}).to_string();
+            }
+            let mut next = self.preview_db.clone();
+            next.insert(key, req["value"].clone());
+            if serde_json::to_vec(&next).map_or(true, |v| v.len() > MAX_DB_BYTES) {
+                return json!({"error":"Preview DB limit exceeded"}).to_string();
+            }
+            self.preview_db = next;
+            return "{\"ok\":true}".into();
+        }
+        if op == "lookup" && self.mode != HostMode::Manifest {
+            let name = req["name"].as_str().unwrap_or("").to_ascii_lowercase();
+            let key = name.strip_suffix("mod").unwrap_or(&name);
+            return crate::modules::MODULES
+                .iter()
+                .find(|(id, _)| *id == key)
+                .map_or_else(
+                    || "null".into(),
+                    |(id, commands)| {
+                        json!({"name":id,"commands":commands,"fully_loaded":true}).to_string()
+                    },
+                );
+        }
         if op == "event_state" && self.mode != HostMode::Manifest {
             if req_json.len() > 256 * 1024 || !req["state"].is_object() {
                 return json!({"error":"Состояние обработчиков превышает 256 КиБ или повреждено"})
@@ -211,6 +267,8 @@ impl HostState {
                     | "random"
                     | "time"
                     | "hash"
+                    | "feed_parse"
+                    | "graphemes"
                     | "loop_control"
                     | "crypto"
             )
@@ -234,6 +292,7 @@ impl HostState {
             "lang" => Ok(json!(self.lang)),
             "get_me" => Ok(json!({"id": self.me_id, "user": self.account_info().0})),
             "get_reply_message" => Ok(self.op_get_reply()),
+            "asset_channel" | "content_channel" => self.op_asset_channel(&req),
             "db_get" => self.op_db_get(&req),
             "db_set" => self.op_db_set(&req),
             "cfg_get" => Ok(self.op_cfg_get(&req)),
@@ -293,6 +352,16 @@ impl HostState {
             "remove_file" => Ok(self.op_remove_file(&req)),
             "send_file" => self.op_send_file(&req),
             "http" => self.op_http(&req),
+            "feed_parse" => parse_feed(req["xml"].as_str().unwrap_or("")),
+            "graphemes" => {
+                use unicode_segmentation::UnicodeSegmentation;
+                let text = req["text"].as_str().unwrap_or_default();
+                if text.len() > 256 * 1024 {
+                    Err("Grapheme input too large".into())
+                } else {
+                    Ok(json!(text.graphemes(true).collect::<Vec<_>>()))
+                }
+            }
             "regex" => self.op_regex(&req),
             "sleep" => self.op_sleep(&req),
             "random" => self.op_random(req["signed"] == true),
@@ -471,10 +540,14 @@ impl HostState {
             "grouped_id":self.msg.as_ref().and_then(Message::grouped_id),
             "args": self.args,
             "text": text,
+            "entities":self.msg.as_ref().map(message_entities).unwrap_or_default(),
+            "mentioned":self.msg.as_ref().is_some_and(Message::mentioned),
+            "silent":self.msg.as_ref().is_some_and(Message::silent),
             "chat_id": chat_id,
             "msg_id": msg_id,
             "sender_id": sender_id,
             "me_id": self.me_id,
+            "uptime":STARTED.elapsed().as_secs(),
             "me": self.account_info().0,
             "bot_id": self.account_info().1,
             "out": out,
@@ -609,6 +682,24 @@ impl HostState {
             .ok_or_else(|| "Telegram недоступен".to_string())?;
         let peer = self.peer.ok_or_else(|| "Чат недоступен".to_string())?;
         Ok((handle, client, peer))
+    }
+
+    fn op_asset_channel(&mut self, req: &Value) -> Result<Value, String> {
+        if self.callback.is_some() {
+            return Err("Каналы недоступны из callback".into());
+        }
+        let (handle, client, _) = self.require_tg()?;
+        if req["op"] == "content_channel" {
+            let (p, _) = handle
+                .block_on(crate::forum::assets(&client))
+                .ok_or("Assets недоступен")?;
+            return Ok(json!({"id":p.id.bot_api_dialog_id()}));
+        }
+        let can_create = self.msg.as_ref().is_some_and(Message::outgoing)
+            && !self.cmd.starts_with("__")
+            && !self.asset_requested;
+        self.asset_requested = true;
+        handle.block_on(crate::forum::module_channel(&client, req, can_create))
     }
 
     fn op_answer(&mut self, req: &Value) -> Result<Value, String> {
@@ -2089,6 +2180,65 @@ fn md5_digest(input: &[u8]) -> [u8; 16] {
     out
 }
 
+fn message_entities(m: &Message) -> Vec<Value> {
+    use tl::Serializable;
+    m.fmt_entities()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| tl_decode::decode(&e.to_bytes(), "MessageEntity").ok())
+        .collect()
+}
+
+fn parse_feed(xml: &str) -> Result<Value, String> {
+    if xml.len() > MAX_HTTP_BODY {
+        return Err("Feed too large".into());
+    }
+    let doc = roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            nodes_limit: 80000,
+            allow_dtd: false,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    for node in doc
+        .descendants()
+        .filter(|n| n.is_element() && matches!(n.tag_name().name(), "entry" | "item"))
+        .take(200)
+    {
+        let text = |tags: &[&str]| {
+            node.children()
+                .find(|child| child.is_element() && tags.contains(&child.tag_name().name()))
+                .and_then(|child| child.text())
+                .unwrap_or("")
+                .trim()
+        };
+        let mut link = text(&["link"]);
+        let mut enclosures = Vec::new();
+        for child in node.children().filter(|c| c.is_element()) {
+            match child.tag_name().name() {
+                "enclosure" | "link"
+                    if child.has_tag_name("enclosure")
+                        || child.attribute("rel") == Some("enclosure") =>
+                {
+                    if let Some(url) = child.attribute("url").or_else(|| child.attribute("href")) {
+                        enclosures.push(json!({"_type":"FeedEnclosure","href":url,"type":child.attribute("type"),"length":child.attribute("length")}));
+                    }
+                }
+                "link" if child.attribute("rel").unwrap_or("alternate") == "alternate" => {
+                    link = child.attribute("href").unwrap_or(link)
+                }
+                _ => {}
+            }
+        }
+        let description = text(&["description", "summary", "content"]);
+        entries.push(json!({"_type":"FeedEntry","title":text(&["title"]),"link":link,"description":description,"summary":description,"published":text(&["published","pubDate","updated"]),"id":text(&["id","guid"]),"enclosures":enclosures}));
+    }
+    Ok(json!({"_type":"Feed","entries":entries,"bozo":false}))
+}
+
 fn message_to_json(m: &Message, me_id: i64) -> Value {
     let sender = m
         .sender_id()
@@ -2097,6 +2247,9 @@ fn message_to_json(m: &Message, me_id: i64) -> Value {
     json!({
         "id": m.id(),
         "text": m.text(),
+        "entities":message_entities(m),
+        "mentioned":m.mentioned(),
+        "silent":m.silent(),
         "sender_id": sender,
         "out": m.outgoing(),
         "replies": m.reply_count().unwrap_or(0),

@@ -1,5 +1,6 @@
 #[path = "../sdk/py_rt.rs"]
 mod py_rt;
+include!("common/runtime.rs");
 
 use Val::{Bool, Int, List, Str};
 use py_rt::{PyRes, Rt, Val};

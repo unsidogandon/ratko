@@ -450,6 +450,8 @@ impl Plugin {
             plugin_name: self.info.name.clone(),
             db_dir,
             cmd: cmd.to_owned(),
+            preview_db: Default::default(),
+            asset_requested: false,
             args: args.to_owned(),
             me_id,
             lang: lang.to_owned(),

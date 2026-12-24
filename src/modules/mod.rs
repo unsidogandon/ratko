@@ -19,7 +19,7 @@ type Reply = Result<String, Box<dyn std::error::Error>>;
 macro_rules! registry {
     ($($module:ident => [$($name:literal),+]),+ $(,)?)=>{
         $(mod $module;)+
-        const MODULES:&[(&str,&[&str])]=&[$((stringify!($module),&[$($name),+])),+];
+        pub(crate) const MODULES:&[(&str,&[&str])]=&[$((stringify!($module),&[$($name),+])),+];
         pub async fn dispatch(mut ctx:Context<'_>)->Reply{
             match ctx.cmd{
                 $($($name)|+ => {

@@ -362,8 +362,8 @@ fn call_stdlib_ext(
             let mut counts: Vec<(String, Val)> = Vec::new();
             if let Some(first) = pos.first() {
                 match first {
-                    Val::Dict(m) | Val::Obj(_, m) => {
-                        for (k, v) in m {
+                    Val::Dict(_) | Val::Obj(_, _) => {
+                        for (k, v) in first.fields() {
                             ext_vec_dict_set(&mut counts, k.clone(), v.clone());
                         }
                     }
@@ -954,7 +954,7 @@ fn call_stdlib_ext(
             }
             Some(Ok(Val::Obj(
                 name.rsplit('.').next().unwrap().into(),
-                fields,
+                fields.into(),
             )))
         }
         "utils.rand" | "inline.rand" | "inline.utils.rand" => Some((|| {
@@ -1054,6 +1054,58 @@ fn call_stdlib_ext(
                 .cloned()
                 .unwrap_or(Val::None))
         })()),
+        "grapheme.graphemes" | "grapheme.length" | "grapheme.slice" => Some((|| {
+            let text = pos
+                .first()
+                .ok_or_else(|| PyErr::new("TypeError", "missing text"))?
+                .to_str();
+            let parts = rt.rpc(Val::Dict(vec![
+                ("op".into(), Val::Str("graphemes".into())),
+                ("text".into(), Val::Str(text)),
+            ]))?;
+            match name {
+                "grapheme.length" => Ok(Val::Int(parts.py_len()?)),
+                "grapheme.slice" => {
+                    let start = pos
+                        .get(1)
+                        .filter(|v| v.truthy())
+                        .map(Val::to_int)
+                        .transpose()?;
+                    let end = pos
+                        .get(2)
+                        .filter(|v| !matches!(v, Val::None))
+                        .map(Val::to_int)
+                        .transpose()?;
+                    Ok(Val::Str(
+                        parts
+                            .slice(start, end, None)?
+                            .to_iter()?
+                            .iter()
+                            .map(Val::to_str)
+                            .collect(),
+                    ))
+                }
+                _ => Ok(parts),
+            }
+        })()),
+        "utils.uptime" | "utils.formatted_uptime" => Some((|| {
+            let t = rt
+                .ctx
+                .dict_get("uptime")
+                .map(Val::to_int)
+                .transpose()?
+                .unwrap_or(0);
+            if name == "utils.uptime" {
+                return Ok(Val::Int(t));
+            }
+            let days = t / 86400;
+            let time = format!("{}:{:02}:{:02}", t / 3600 % 24, t / 60 % 60, t % 60);
+            Ok(Val::Str(if days > 0 {
+                format!("{days} day(s), {time}")
+            } else {
+                time
+            }))
+        })()),
         "utils.get_topic" => Some((|| {
             let Some(msg) = pos.first() else {
                 return Ok(Val::None);
@@ -1085,6 +1137,62 @@ fn call_stdlib_ext(
             Ok(Val::None)
         })()),
         "utils.dnd" => Some(Ok(Val::Bool(true))),
+        "pointers.PointerDict" | "pointers.PointerList" => Some((|| {
+            let ns = ext_arg(&pos, &kw, 1, "module")
+                .ok_or_else(|| PyErr::new("TypeError", "missing module"))?
+                .to_str();
+            let key = ext_arg(&pos, &kw, 2, "key")
+                .ok_or_else(|| PyErr::new("TypeError", "missing key"))?
+                .to_str();
+            let default = ext_arg(&pos, &kw, 3, "default")
+                .cloned()
+                .unwrap_or_else(|| {
+                    if name.ends_with("Dict") {
+                        Val::Dict(vec![])
+                    } else {
+                        Val::List(vec![])
+                    }
+                });
+            let value = rt.db_get(&ns, &key, default)?;
+            Ok(Val::obj(
+                "DbPointer",
+                vec![
+                    ("ns", Val::Str(ns)),
+                    ("key", Val::Str(key)),
+                    ("value", value),
+                ],
+            ))
+        })()),
+        "utils.wait_for_content_channel" => Some(
+            rt.rpc(Val::Dict(vec![(
+                "op".into(),
+                Val::Str("content_channel".into()),
+            )]))
+            .and_then(|v| v.get_attr("id")),
+        ),
+        "utils.asset_channel" => Some((|| {
+            let mut fields = vec![("op".into(), Val::Str("asset_channel".into()))];
+            for (idx, key) in ["title", "description"].iter().enumerate() {
+                fields.push((
+                    key.to_string(),
+                    ext_arg(&pos, &kw, idx + 1, key)
+                        .cloned()
+                        .unwrap_or(Val::None),
+                ));
+            }
+            for key in ["channel", "forum", "invite_bot"] {
+                fields.push((
+                    key.into(),
+                    Val::Bool(ext_kw_get(&kw, key).is_some_and(Val::truthy)),
+                ));
+            }
+            let Val::Dict(data) = rt.rpc(Val::Dict(fields))? else {
+                return Err(PyErr::new("RuntimeError", "invalid asset channel"));
+            };
+            let channel = Val::Obj("Channel".into(), data.into());
+            let created = channel.get_attr("created")?;
+            Ok(Val::List(vec![channel, created]))
+        })()),
         "utils.asset_forum_topic" => Some(ext_asset_forum_topic(rt, pos, kw)),
         _ => Some(rt.call_builtin(name, pos, kw)),
     }

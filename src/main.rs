@@ -29,6 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args().nth(1).as_deref() == Some("--convert-worker") {
         return Ok(convert::worker()?);
     }
+    std::sync::LazyLock::force(&plugin_host::STARTED);
     if env::args().nth(1).as_deref() == Some("--verify-wasm") {
         let path = env::args().nth(2).ok_or("Укажи путь к .wasm")?;
         let arg = env::args().nth(3).unwrap_or_default();

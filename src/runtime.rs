@@ -36,7 +36,7 @@ fn utc_hms() -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-fn redact_log(text: &str) -> String {
+pub(crate) fn redact_log(text: &str) -> String {
     static REDACT: OnceLock<regex::Regex> = OnceLock::new();
     let re = REDACT.get_or_init(|| {
         regex::Regex::new(

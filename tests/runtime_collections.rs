@@ -1,5 +1,6 @@
 #[path = "../sdk/py_rt.rs"]
 mod py_rt;
+include!("common/runtime.rs");
 
 use Val::{Int, List, Str};
 use py_rt::{Rt, Val, json_parse, range_iter};
