@@ -311,5 +311,122 @@ class RichInlineResponseTest(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class RichEditFallbackTextTest(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        from herokutl.tl.functions.messages import (
+            EditInlineBotMessageRequest,
+            EditMessageRequest,
+        )
+        from herokutl.tl.types import (
+            InputBotInlineMessageID64,
+            InputPeerSelf,
+            InputRichMessageHTML,
+            InputRichMessageMarkdown,
+        )
+
+        from heroku.inline.tl import TelethonBot
+        from heroku.tl_cache import CustomTelegramClient
+
+        cls.EditInlineBotMessageRequest = EditInlineBotMessageRequest
+        cls.EditMessageRequest = EditMessageRequest
+        cls.InputBotInlineMessageID64 = InputBotInlineMessageID64
+        cls.InputPeerSelf = InputPeerSelf
+        cls.InputRichMessageHTML = InputRichMessageHTML
+        cls.InputRichMessageMarkdown = InputRichMessageMarkdown
+        cls.TelethonBot = TelethonBot
+        cls.CustomTelegramClient = CustomTelegramClient
+
+    async def test_custom_client_edit_rich_message_passes_fallback_text(self):
+        client = object.__new__(self.CustomTelegramClient)
+        client.get_input_entity = AsyncMock(return_value=self.InputPeerSelf())
+        client.build_reply_markup = Mock(return_value=None)
+        client._get_response_message = Mock(return_value="edited-message")
+
+        sent_requests = []
+
+        async def fake_call(request):
+            sent_requests.append(request)
+            return "raw-updates"
+
+        with unittest.mock.patch.object(
+            self.CustomTelegramClient, "__call__", side_effect=fake_call
+        ):
+            result = await client.edit_rich_message(
+                "me",
+                42,
+                html="<h1>ratko</h1><p>updated</p>",
+            )
+            self.assertEqual(result, "edited-message")
+            self.assertEqual(len(sent_requests), 1)
+            req = sent_requests[0]
+            self.assertIsInstance(req, self.EditMessageRequest)
+            self.assertEqual(req.id, 42)
+            self.assertEqual(req.message, "ratkoupdated")
+            self.assertIsInstance(req.rich_message, self.InputRichMessageHTML)
+            self.assertEqual(req.rich_message.html, "<h1>ratko</h1><p>updated</p>")
+
+            # Media-only / empty-text HTML falls back to non-empty space, never ""
+            await client.edit_rich_message(
+                "me",
+                43,
+                html='<figure><img src="https://example.invalid/a.png"/></figure>',
+            )
+            self.assertEqual(sent_requests[1].message, " ")
+
+            # Markdown rich edit also carries fallback text
+            await client.edit_rich_message("me", 44, markdown="**bold**")
+            self.assertEqual(sent_requests[2].message, "**bold**")
+
+            # Pre-constructed InputRichMessageHTML / InputRichMessageMarkdown
+            await client.edit_rich_message(
+                "me",
+                45,
+                rich_message=self.InputRichMessageHTML(html="<b>rich html</b>"),
+            )
+            self.assertEqual(sent_requests[3].message, "rich html")
+            self.assertIsInstance(sent_requests[3].rich_message, self.InputRichMessageHTML)
+
+            await client.edit_rich_message(
+                "me",
+                46,
+                rich_message=self.InputRichMessageMarkdown(markdown="_rich md_"),
+            )
+            self.assertEqual(sent_requests[4].message, "_rich md_")
+            self.assertIsInstance(
+                sent_requests[4].rich_message, self.InputRichMessageMarkdown
+            )
+
+    async def test_telethon_bot_edit_rich_message_passes_fallback_text(self):
+        raw_client = AsyncMock(return_value="ok")
+        raw_client.get_input_entity = AsyncMock(return_value=self.InputPeerSelf())
+        raw_client.build_reply_markup = Mock(return_value=None)
+        bot = self.TelethonBot(raw_client)
+
+        await bot.edit_rich_message(
+            html="<h1>ratko</h1>",
+            chat_id=123,
+            message_id=45,
+        )
+        chat_req = raw_client.call_args.args[0]
+        self.assertIsInstance(chat_req, self.EditMessageRequest)
+        self.assertEqual(chat_req.id, 45)
+        self.assertEqual(chat_req.message, "ratko")
+        self.assertIsInstance(chat_req.rich_message, self.InputRichMessageHTML)
+
+        inline_id = self.InputBotInlineMessageID64(
+            dc_id=2, owner_id=1, id=99, access_hash=0
+        )
+        await bot.edit_rich_message(
+            html="<h1>inline</h1>",
+            inline_message_id=inline_id,
+        )
+        inline_req = raw_client.call_args.args[0]
+        self.assertIsInstance(inline_req, self.EditInlineBotMessageRequest)
+        self.assertEqual(inline_req.id, inline_id)
+        self.assertEqual(inline_req.message, "inline")
+        self.assertIsInstance(inline_req.rich_message, self.InputRichMessageHTML)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -236,11 +236,18 @@ class CommandDispatcher:
 
         def wrap(method):
             async def wrapped(*args, **kwargs):
-                if args:
-                    args = (transform(args[0]), *args[1:])
-                for key in ("text", "message", "caption"):
-                    if key in kwargs and isinstance(kwargs[key], str):
-                        kwargs[key] = transform(kwargs[key])
+                if utils.should_replace_tg_emoji_tags(
+                    kwargs.get("parse_mode", ()),
+                    default_parse_mode=getattr(
+                        getattr(message, "client", None), "parse_mode", None
+                    ),
+                    formatting_entities=kwargs.get("formatting_entities"),
+                ):
+                    if args:
+                        args = (transform(args[0]), *args[1:])
+                    for key in ("text", "message", "caption"):
+                        if key in kwargs and isinstance(kwargs[key], str):
+                            kwargs[key] = transform(kwargs[key])
                 return await method(*args, **kwargs)
 
             return wrapped

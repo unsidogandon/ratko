@@ -89,6 +89,25 @@ def _emoji_links_target(message: typing.Any) -> typing.Any:
     return getattr(manager, "_client", None) or message
 
 
+def should_replace_tg_emoji_tags(
+    parse_mode: typing.Any = (),
+    *,
+    default_parse_mode: typing.Any = None,
+    formatting_entities: typing.Any = None,
+) -> bool:
+    if formatting_entities is not None:
+        return False
+
+    effective = default_parse_mode if parse_mode == () else parse_mode
+    if effective is None or effective is False:
+        return False
+
+    if isinstance(effective, str):
+        return effective.lower() in {"html", "htm"}
+
+    return effective is parser
+
+
 def replace_tg_emoji_tags(response: str, message: typing.Any) -> str:
     if not isinstance(response, str):
         return response
@@ -627,18 +646,22 @@ async def answer(
         case _ if "reply_to" in kwargs:
             kwargs.pop("reply_to")
 
-    parse_mode = herokutl.utils.sanitize_parse_mode(
-        kwargs.pop(
-            "parse_mode",
-            message.client.parse_mode,
+    asfile = kwargs.pop("asfile", False)
+
+    if isinstance(response, str) and not asfile:
+        raw_parse_mode = kwargs.pop("parse_mode", ())
+        parse_mode = herokutl.utils.sanitize_parse_mode(
+            message.client.parse_mode if raw_parse_mode == () else raw_parse_mode
         )
-    )
-
-    if isinstance(response, str):
-        response = replace_tg_emoji_tags(response, message)
-
-    if isinstance(response, str) and not kwargs.pop("asfile", False):
-        text, entities = parse_mode.parse(response)
+        formatting_entities = kwargs.get("formatting_entities")
+        if formatting_entities is not None:
+            text, entities = response, formatting_entities
+        else:
+            if should_replace_tg_emoji_tags(parse_mode):
+                response = replace_tg_emoji_tags(response, message)
+            text, entities = (
+                parse_mode.parse(response) if parse_mode else (response, [])
+            )
 
         if len(text) >= 4096 and not hasattr(message, "heroku_grepped"):
             try:

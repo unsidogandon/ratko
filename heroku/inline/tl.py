@@ -35,6 +35,19 @@ class TelethonBot:
     def __getattr__(self, item: str):
         return getattr(self.client, item)
 
+    def _should_emoji_text(self, kwargs: dict) -> bool:
+        from .. import utils
+
+        checker = getattr(utils, "should_replace_tg_emoji_tags", None)
+        if checker is None:
+            return False
+
+        return checker(
+            kwargs.get("parse_mode", ()),
+            default_parse_mode=getattr(self.client, "parse_mode", None),
+            formatting_entities=kwargs.get("formatting_entities"),
+        )
+
     def _emoji_text(self, text):
         if not isinstance(text, str):
             return text
@@ -357,7 +370,7 @@ class TelethonBot:
 
     async def send_file(self, *args, **kwargs):
         kwargs = dict(kwargs)
-        if "caption" in kwargs:
+        if "caption" in kwargs and self._should_emoji_text(kwargs):
             kwargs["caption"] = self._emoji_text(kwargs["caption"])
         return await self.client.send_file(*args, **kwargs)
 
