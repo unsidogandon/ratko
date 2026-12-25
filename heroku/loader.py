@@ -714,7 +714,7 @@ class Modules:
                     Path(mod).resolve()
                     for mod in _iter_module_files(
                         LOADED_MODULES_DIR,
-                        include=lambda name: name.endswith(f"{self.client.tg_id}.py"),
+                        include=lambda name: name.endswith(f"_{self.client.tg_id}.py"),
                     )
                 ]
             )
