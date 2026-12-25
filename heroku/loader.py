@@ -107,6 +107,7 @@ __all__ = [
     "inline_everyone",
     "loop",
     "need_update",
+    "resolve_missing_requirement",
 ]
 
 logger = logging.getLogger(__name__)
@@ -160,6 +161,34 @@ IMPORT_PIP_ALIASES = {
     "herokutl": "herokutl",
     "markdown_it": "markdown-it-py",
 }
+
+INTERNAL_IMPORT_PACKAGES = frozenset(
+    {"heroku", "herokutl", "hikka", "hikkatl", "telethon"}
+)
+
+
+def resolve_missing_requirement(exc: ImportError) -> str | None:
+    if not isinstance(exc, ModuleNotFoundError):
+        return None
+
+    exc_name = getattr(exc, "name", None) or ""
+    top_pkg = exc_name.split(".", 1)[0]
+    if not top_pkg or top_pkg.lower() in INTERNAL_IMPORT_PACKAGES:
+        return None
+
+    if "." in exc_name:
+        try:
+            top_installed = importlib.util.find_spec(top_pkg) is not None
+        except (ImportError, ValueError):
+            top_installed = False
+        if top_installed:
+            return None
+
+    req_name = IMPORT_PIP_ALIASES.get(
+        exc_name.lower(),
+        IMPORT_PIP_ALIASES.get(top_pkg.lower(), top_pkg),
+    )
+    return req_name or None
 
 USER_INSTALL = "PIP_TARGET" not in os.environ and "VIRTUAL_ENV" not in os.environ
 
@@ -744,6 +773,7 @@ class Modules:
         module_name: str,
         origin: str = "<core>",
         save_fs: bool = False,
+        install_requires: bool = True,
     ) -> Module:
         """Register single module from importlib spec"""
         with contextlib.suppress(AttributeError):
@@ -769,7 +799,12 @@ class Modules:
                     spec.loader.exec_module(module)
                     break
                 except ImportError as e:
-                    if not getattr(spec.loader, "data", None) or attempted:
+                    if not install_requires or not getattr(spec.loader, "data", None) or attempted:
+                        raise
+
+                    exc_name = getattr(e, "name", None) or ""
+                    top_pkg = exc_name.split(".", 1)[0]
+                    if top_pkg.lower() in INTERNAL_IMPORT_PACKAGES:
                         raise
 
                     data = spec.loader.data
@@ -790,28 +825,11 @@ class Modules:
                         )
                     )
 
-                    exc_name = (getattr(e, "name", None) or "").lower()
-                    top_pkg = exc_name.split(".", 1)[0]
-                    if (
-                        isinstance(e, ModuleNotFoundError)
-                        and top_pkg
-                        and top_pkg
-                        not in {"heroku", "herokutl", "hikka", "hikkatl", "telethon"}
-                    ):
-                        try:
-                            top_installed = (
-                                "." in exc_name
-                                and importlib.util.find_spec(top_pkg) is not None
-                            )
-                        except (ImportError, ValueError):
-                            top_installed = False
-                        if not top_installed:
-                            requirements.append(
-                                IMPORT_PIP_ALIASES.get(
-                                    exc_name,
-                                    IMPORT_PIP_ALIASES.get(top_pkg, top_pkg),
-                                )
-                            )
+                    missing_req = resolve_missing_requirement(e)
+                    if missing_req and missing_req.lower() not in {
+                        req.lower() for req in requirements
+                    }:
+                        requirements.append(missing_req)
 
                     if not requirements:
                         raise
@@ -862,16 +880,8 @@ class Modules:
                 ret.name = ret.strings["name"]
 
             await self.complete_registration(ret)
-            if save_fs and not (origin or "").startswith(
-                ("http://", "https://", "<core", "<file")
-            ):
-                Path(LOADED_MODULES_DIR).mkdir(parents=True, exist_ok=True)
-                path = os.path.join(
-                    LOADED_MODULES_DIR,
-                    f"{ret.__class__.__name__}_{self.client.tg_id}.py",
-                )
-                Path(path).write_text(ret.__source__, encoding="utf-8")
-                logger.debug("Saved class %s to path %s", ret.__class__.__name__, path)
+            if save_fs:
+                self.save_module_fs(ret)
         except BaseException:
             if sys.modules.get(module_name) is module:
                 if previous_module is None or (
@@ -887,6 +897,19 @@ class Modules:
             raise
 
         return ret
+
+    def save_module_fs(self, instance: Module) -> Path | None:
+        origin = getattr(instance, "__origin__", "") or ""
+        if origin.lower().startswith(("http://", "https://", "<core", "<file")):
+            return None
+
+        Path(LOADED_MODULES_DIR).mkdir(parents=True, exist_ok=True)
+        path = Path(LOADED_MODULES_DIR) / (
+            f"{instance.__class__.__name__}_{self.client.tg_id}.py"
+        )
+        main._atomic_write_text(path, instance.__source__)
+        logger.debug("Saved class %s to path %s", instance.__class__.__name__, path)
+        return path
 
     @staticmethod
     def _forget_module_namespace(instance: Module):

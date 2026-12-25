@@ -19,7 +19,6 @@ import difflib
 import functools
 import hashlib
 import importlib
-import importlib.util
 import inspect
 import io
 import logging
@@ -192,7 +191,9 @@ class LoaderMod(loader.Module):
                 **{
                     module.__class__.__name__: module.__origin__
                     for module in self.allmodules.modules
-                    if module.__origin__.startswith("http")
+                    if (module.__origin__ or "")
+                    .lower()
+                    .startswith(("http://", "https://"))
                 },
             },
         )
@@ -924,13 +925,18 @@ class LoaderMod(loader.Module):
             await call.edit(self.strings["requirements_restarted"])
             await self.invoke("restart", "-f", message=message)
 
+        instance = None
+
         async def core_overwrite(e: CoreOverwriteError):
             nonlocal message
 
-            with contextlib.suppress(Exception):
-                await self.allmodules._shutdown_module(instance, "failed installation")
-            with contextlib.suppress(Exception):
-                self.allmodules.modules.remove(instance)
+            if instance is not None:
+                with contextlib.suppress(Exception):
+                    await self.allmodules._shutdown_module(
+                        instance, "failed installation"
+                    )
+                with contextlib.suppress(Exception):
+                    self.allmodules.modules.remove(instance)
 
             if not message:
                 return
@@ -957,36 +963,20 @@ class LoaderMod(loader.Module):
                     spec,
                     module_name,
                     origin,
-                    save_fs=save_fs,
+                    save_fs=False,
+                    install_requires=False,
                 )
             except ImportError as e:
-                exc_name = getattr(e, "name", None) or ""
-                top_pkg = exc_name.split(".", 1)[0]
-                if not isinstance(e, ModuleNotFoundError) or not top_pkg or (
-                    top_pkg.lower()
-                    in {"heroku", "herokutl", "hikka", "hikkatl", "telethon"}
-                ):
+                req_name = loader.resolve_missing_requirement(e)
+                if not req_name:
                     raise
-                if "." in exc_name:
-                    try:
-                        top_installed = importlib.util.find_spec(top_pkg) is not None
-                    except (ImportError, ValueError):
-                        top_installed = False
-                    if top_installed:
-                        raise
 
+                exc_name = getattr(e, "name", None) or req_name
                 logger.info(
                     "Module loading failed, attemping dependency installation (%s)",
                     exc_name,
                 )
-                req_name = loader.IMPORT_PIP_ALIASES.get(
-                    exc_name.lower(),
-                    loader.IMPORT_PIP_ALIASES.get(top_pkg.lower(), top_pkg),
-                )
-                requirements = [req_name] if req_name else []
-
-                if not requirements:
-                    raise Exception("Nothing to install") from e
+                requirements = [req_name]
 
                 logger.debug("Installing requirements: %s", requirements)
 
@@ -1047,11 +1037,13 @@ class LoaderMod(loader.Module):
                 return False
             except (loader.LoadError, ScamDetectionError) as e:
                 logger.error("Module %s failed security checks: %s", module_label, e)
-                with contextlib.suppress(Exception):
-                    await self.allmodules.unload_module(instance.__class__.__name__)
-
-                with contextlib.suppress(Exception):
-                    self.allmodules.modules.remove(instance)
+                if instance is not None:
+                    if instance in self.allmodules.modules:
+                        self.allmodules.modules.remove(instance)
+                    with contextlib.suppress(Exception):
+                        await self.allmodules._shutdown_module(
+                            instance, "failed installation"
+                        )
 
                 if message:
                     if isinstance(e, loader.LoadError):
@@ -1067,7 +1059,11 @@ class LoaderMod(loader.Module):
                             message,
                             (
                                 self.strings["scam_module"].format(
-                                    name=instance.__class__.__name__,
+                                    name=(
+                                        instance.__class__.__name__
+                                        if instance is not None
+                                        else module_label
+                                    ),
                                     prefix=self.get_prefix(),
                                 )
                             ),
@@ -1127,6 +1123,9 @@ class LoaderMod(loader.Module):
                 finally:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+
+                if save_fs:
+                    self.allmodules.save_module_fs(instance)
             except CoreOverwriteError as e:
                 logger.error(
                     "Module %s tried to overwrite core %s %s during ready stage",
@@ -1142,11 +1141,12 @@ class LoaderMod(loader.Module):
                     module_label,
                     e,
                 )
-                with contextlib.suppress(Exception):
-                    await self.allmodules.unload_module(instance.__class__.__name__)
-
-                with contextlib.suppress(Exception):
+                if instance in self.allmodules.modules:
                     self.allmodules.modules.remove(instance)
+                with contextlib.suppress(Exception):
+                    await self.allmodules._shutdown_module(
+                        instance, "failed installation"
+                    )
 
                 if message:
                     if isinstance(e, loader.LoadError):
@@ -1174,11 +1174,12 @@ class LoaderMod(loader.Module):
                     module_label,
                     e,
                 )
-                with contextlib.suppress(Exception):
-                    await self.allmodules.unload_module(instance.__class__.__name__)
-
-                with contextlib.suppress(Exception):
+                if instance in self.allmodules.modules:
                     self.allmodules.modules.remove(instance)
+                with contextlib.suppress(Exception):
+                    await self.allmodules._shutdown_module(
+                        instance, "failed installation"
+                    )
 
                 if message:
                     await utils.answer(

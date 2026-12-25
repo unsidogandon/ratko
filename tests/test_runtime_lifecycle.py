@@ -21,8 +21,10 @@ import os
 import random
 import re
 import shlex
+import shutil
 import signal
 import sys
+import tempfile
 import time
 import traceback
 import typing
@@ -84,6 +86,9 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
             def internal_init(self):
                 pass
 
+            def config_complete(self):
+                pass
+
             async def on_unload(self):
                 pass
 
@@ -93,16 +98,34 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
             async def client_ready(self):
                 pass
 
+        atomic_write_text = load_definition(
+            "heroku/main.py",
+            "_atomic_write_text",
+            {"os": os, "Path": Path, "tempfile": tempfile},
+        )
         self.namespace = {
             "asyncio": asyncio, "contextlib": contextlib, "copy": copy,
             "importlib": importlib, "inspect": inspect, "sys": sys, "os": os,
-            "Path": Path, "Module": Module, "logger": Mock(),
+            "re": re, "Path": Path, "Module": Module, "logger": Mock(),
+            "main": SimpleNamespace(_atomic_write_text=atomic_write_text),
             "utils": SimpleNamespace(iter_attrs=lambda obj: []),
             "InfiniteLoop": type("InfiniteLoop", (), {}),
-            "VALID_PIP_PACKAGES": re.compile(r"#requires: (.+)"),
-            "IMPORT_PIP_ALIASES": {}, "MODULES_LANGPACKS_PATH": Path("unused"),
+            "MODULES_LANGPACKS_PATH": Path("unused"),
         }
-        for name in ("LoadError", "CoreOverwriteError", "SelfUnload", "SelfSuspend"):
+        for name in (
+            "VALID_PIP_PACKAGES",
+            "IMPORT_PIP_ALIASES",
+            "INTERNAL_IMPORT_PACKAGES",
+            "resolve_missing_requirement",
+        ):
+            load_definition("heroku/loader.py", name, self.namespace)
+        for name in (
+            "LoadError",
+            "CoreOverwriteError",
+            "CoreUnloadError",
+            "SelfUnload",
+            "SelfSuspend",
+        ):
             load_definition("heroku/types.py", name, self.namespace)
         Module.create_task = load_definition(
             "heroku/types.py", "Module.create_task", self.namespace,
@@ -118,11 +141,12 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         bind_methods(
             registry_type, "heroku/loader.py", "Modules",
             (
-                "register_module", "complete_registration", "_forget_module_namespace",
-                "_shutdown_module", "_finish_shutdown", "_finish_shutdown_handlers",
-                "_wait_module_tasks", "_consume_shutdown_result", "send_ready_one",
-                "_send_ready_one", "find_alias", "_rebuild_alias_index",
-                "unregister_event_handlers",
+                "register_module", "save_module_fs", "complete_registration",
+                "_forget_module_namespace", "_shutdown_module", "_finish_shutdown",
+                "_finish_shutdown_handlers", "_wait_module_tasks",
+                "_consume_shutdown_result", "send_ready_one", "_send_ready_one",
+                "find_alias", "_rebuild_alias_index", "unregister_event_handlers",
+                "unload_module",
             ), self.namespace,
             static=("_forget_module_namespace", "_consume_shutdown_result"),
         )
@@ -360,11 +384,16 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
             "ast": ast, "hashlib": hashlib, "re": re,
             "ModuleSpec": importlib.machinery.ModuleSpec,
             "loader": SimpleNamespace(
-                StringLoader=self.StringLoader, LoadError=self.namespace["LoadError"],
+                StringLoader=self.StringLoader,
+                LoadError=self.namespace["LoadError"],
                 SelfUnload=self.namespace["SelfUnload"],
                 SelfSuspend=self.namespace["SelfSuspend"],
+                IMPORT_PIP_ALIASES=self.namespace["IMPORT_PIP_ALIASES"],
+                VALID_PIP_PACKAGES=self.namespace["VALID_PIP_PACKAGES"],
+                resolve_missing_requirement=self.namespace["resolve_missing_requirement"],
             ),
             "Message": type("Message", (), {}),
+            "Channel": type("Channel", (), {}),
             "ScamDetectionError": type("ScamDetectionError", (Exception,), {}),
         })
         external_type = type("ExternalLoader", (), {})
@@ -377,6 +406,7 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         external.allmodules = self.registry
         external.config = {"MODULES_REPO": "https://example.invalid"}
         external.strings = {"load_failed": "failed"}
+        external.lookup = Mock(return_value={})
         return external
 
     async def test_config_failure_cleans_the_external_module(self):
@@ -436,9 +466,6 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.registry.find_alias("protected"))
 
     async def test_fheta_and_custom_origins_persist_to_disk_and_reload(self):
-        import tempfile
-        import shutil
-
         source = (
             "from _ratko_lifecycle_stub import Module\n"
             "class FhetaSampleMod(Module):\n"
@@ -493,7 +520,12 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         fresh_type = type("FreshRegistry", (), {})
         bind_methods(
             fresh_type, "heroku/loader.py", "Modules",
-            ("_register_modules", "register_module", "complete_registration"),
+            (
+                "_register_modules",
+                "register_module",
+                "save_module_fs",
+                "complete_registration",
+            ),
             fresh_ns,
         )
         fresh = fresh_type()
@@ -556,6 +588,405 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(result2)
         external.install_requirements.assert_not_awaited()
+
+    async def test_failed_update_preserves_v1_on_disk_and_restart_restores_v1(self):
+        class CallableStrings(dict):
+            def __call__(self, key):
+                return self[key]
+
+        v1_source = (
+            "from _ratko_lifecycle_stub import Module\n"
+            "class FhetaUpdateMod(Module):\n"
+            "    strings = {'name': 'FhetaUpdate'}\n"
+            "    async def fhetavercmd(self, message):\n"
+            "        return 'v1'\n"
+        )
+        v2_config_fail = (
+            "from _ratko_lifecycle_stub import Module\n"
+            "class FhetaUpdateMod(Module):\n"
+            "    strings = {'name': 'FhetaUpdate'}\n"
+            "    def config_complete(self):\n"
+            "        raise ValueError('v2 config failure')\n"
+            "    async def fhetavercmd(self, message):\n"
+            "        return 'v2-config-fail'\n"
+        )
+        v2_ready_error = (
+            "from _ratko_lifecycle_stub import Module\n"
+            "class FhetaUpdateMod(Module):\n"
+            "    strings = {'name': 'FhetaUpdate'}\n"
+            "    async def client_ready(self):\n"
+            "        raise RuntimeError('v2 ready failure')\n"
+            "    async def fhetavercmd(self, message):\n"
+            "        return 'v2-ready-error'\n"
+        )
+        v2_load_error = (
+            "from _ratko_lifecycle_stub import LoadError, Module\n"
+            "class FhetaUpdateMod(Module):\n"
+            "    strings = {'name': 'FhetaUpdate'}\n"
+            "    async def client_ready(self):\n"
+            "        raise LoadError('v2 load error')\n"
+            "    async def fhetavercmd(self, message):\n"
+            "        return 'v2-load-error'\n"
+        )
+        v2_self_unload = (
+            "from _ratko_lifecycle_stub import Module, SelfUnload\n"
+            "class FhetaUpdateMod(Module):\n"
+            "    strings = {'name': 'FhetaUpdate'}\n"
+            "    async def client_ready(self):\n"
+            "        raise SelfUnload('v2 self unload')\n"
+            "    async def fhetavercmd(self, message):\n"
+            "        return 'v2-self-unload'\n"
+        )
+        v2_self_suspend = (
+            "from _ratko_lifecycle_stub import Module, SelfSuspend\n"
+            "class FhetaUpdateMod(Module):\n"
+            "    strings = {'name': 'FhetaUpdate'}\n"
+            "    async def client_ready(self):\n"
+            "        raise SelfSuspend('v2 self suspend')\n"
+            "    async def fhetavercmd(self, message):\n"
+            "        return 'v2-self-suspend'\n"
+        )
+        v2_ok_source = (
+            "from _ratko_lifecycle_stub import Module\n"
+            "class FhetaUpdateMod(Module):\n"
+            "    strings = {'name': 'FhetaUpdate'}\n"
+            "    async def fhetavercmd(self, message):\n"
+            "        return 'v2'\n"
+        )
+
+        self.stub.LoadError = self.namespace["LoadError"]
+        self.stub.SelfUnload = self.namespace["SelfUnload"]
+        self.stub.SelfSuspend = self.namespace["SelfSuspend"]
+        tmpdir = tempfile.mkdtemp(prefix="ratko-atomic-update-")
+        self.addCleanup(shutil.rmtree, tmpdir, True)
+        self.namespace["LOADED_MODULES_DIR"] = tmpdir
+        expected_file = Path(tmpdir) / "FhetaUpdateMod_1.py"
+
+        external = self.make_external_loader()
+
+        def send_config_one(mod, skip_hook=False):
+            mod.strings = CallableStrings(getattr(mod, "strings", {"name": "FhetaUpdate"}))
+            if not skip_hook:
+                mod.config_complete()
+
+        self.registry.send_config_one = send_config_one
+        self.registry.register_inline_stuff = Mock()
+
+        iter_files = load_definition(
+            "heroku/loader.py", "_iter_module_files", self.namespace
+        )
+
+        async def simulate_restart_and_run_cmd():
+            fresh_ns = dict(self.namespace)
+            fresh_ns["__package__"] = "heroku"
+            fresh_ns["MODULES_NAME"] = "modules"
+            fresh_ns["StringLoader"] = self.StringLoader
+            fresh_type = type("FreshRegistry", (), {})
+            bind_methods(
+                fresh_type, "heroku/loader.py", "Modules",
+                (
+                    "_register_modules",
+                    "register_module",
+                    "save_module_fs",
+                    "complete_registration",
+                ),
+                fresh_ns,
+            )
+            fresh = fresh_type()
+            fresh.modules = []
+            fresh.commands = {}
+            fresh.client = SimpleNamespace(tg_id=1, list_event_handlers=lambda: [])
+            fresh.allclients = []
+            fresh._db = {}
+            fresh._remove_core_protection = False
+            fresh.register_commands = lambda inst: fresh.commands.update(
+                {
+                    attr[:-3].lower(): getattr(inst, attr)
+                    for attr in dir(inst)
+                    if attr.endswith("cmd") and callable(getattr(inst, attr))
+                }
+            )
+            fresh.register_watchers = Mock()
+            fresh.register_raw_handlers = Mock()
+            fresh.register_bot_update_handlers = Mock()
+            fresh.register_inline_stuff = Mock()
+
+            saved_files = [
+                Path(p).resolve()
+                for p in iter_files(tmpdir, include=lambda fname: fname.endswith("1.py"))
+            ]
+            self.assertEqual(len(saved_files), 1)
+            loaded = await fresh._register_modules(saved_files, "<file>")
+            self.assertEqual(len(loaded), 1)
+            fresh.register_commands(loaded[0])
+            try:
+                return await fresh.commands["fhetaver"](None)
+            finally:
+                sys.modules.pop(loaded[0].__python_module__.__name__, None)
+
+        # 1. Install v1 via external.load_module -> saved atomically to disk
+        ok_v1 = await external.load_module(
+            v1_source,
+            None,
+            origin="fheta://test/v1",
+            save_fs=True,
+            did_requires=True,
+            did_packages=True,
+        )
+        self.assertTrue(ok_v1)
+        self.assertEqual([p.name for p in Path(tmpdir).iterdir()], ["FhetaUpdateMod_1.py"])
+        self.assertEqual(expected_file.read_text(encoding="utf-8"), v1_source)
+
+        # 2. Failed v2 updates must preserve v1 verbatim on disk with no leftover .tmp files
+        for label, bad_source in (
+            ("config_complete", v2_config_fail),
+            ("client_ready_runtime_error", v2_ready_error),
+            ("client_ready_load_error", v2_load_error),
+            ("client_ready_self_unload", v2_self_unload),
+            ("client_ready_self_suspend", v2_self_suspend),
+        ):
+            with self.subTest(failure=label):
+                ok_v2 = await external.load_module(
+                    bad_source,
+                    None,
+                    origin=f"fheta://test/{label}",
+                    save_fs=True,
+                    did_requires=True,
+                    did_packages=True,
+                )
+                self.assertFalse(ok_v2)
+                self.assertEqual(
+                    [p.name for p in Path(tmpdir).iterdir()],
+                    ["FhetaUpdateMod_1.py"],
+                )
+                self.assertEqual(expected_file.read_text(encoding="utf-8"), v1_source)
+                self.assertEqual(await simulate_restart_and_run_cmd(), "v1")
+
+        # 2b. OSError during atomic disk save cleans up v2 from memory and keeps v1 on disk
+        with patch.object(
+            self.namespace["main"],
+            "_atomic_write_text",
+            side_effect=OSError("disk full"),
+        ):
+            ok_v2_io = await external.load_module(
+                v2_ok_source,
+                None,
+                origin="fheta://test/io-error",
+                save_fs=True,
+                did_requires=True,
+                did_packages=True,
+            )
+        self.assertFalse(ok_v2_io)
+        self.assertEqual(self.registry.modules, [])
+        self.assertEqual([p.name for p in Path(tmpdir).iterdir()], ["FhetaUpdateMod_1.py"])
+        self.assertEqual(expected_file.read_text(encoding="utf-8"), v1_source)
+        self.assertEqual(await simulate_restart_and_run_cmd(), "v1")
+
+        # 2c. Symlink target refuses save_module_fs, cleans up v2 from memory, and leaves target untouched
+        symdir = tempfile.mkdtemp(prefix="ratko-atomic-symlink-")
+        self.addCleanup(shutil.rmtree, symdir, True)
+        real_target = Path(symdir) / "outside.py"
+        real_target.write_text("# sentinel", encoding="utf-8")
+        symlink_path = Path(symdir) / "FhetaUpdateMod_1.py"
+        symlink_path.symlink_to(real_target)
+        self.namespace["LOADED_MODULES_DIR"] = symdir
+        try:
+            ok_v2_sym = await external.load_module(
+                v2_ok_source,
+                None,
+                origin="fheta://test/symlink",
+                save_fs=True,
+                did_requires=True,
+                did_packages=True,
+            )
+            self.assertFalse(ok_v2_sym)
+            self.assertEqual(self.registry.modules, [])
+            self.assertEqual(real_target.read_text(encoding="utf-8"), "# sentinel")
+        finally:
+            self.namespace["LOADED_MODULES_DIR"] = tmpdir
+
+        # 3. Succeeding v2 update atomically replaces the file on disk with v2
+        ok_v2 = await external.load_module(
+            v2_ok_source,
+            None,
+            origin="fheta://test/v2",
+            save_fs=True,
+            did_requires=True,
+            did_packages=True,
+        )
+        self.assertTrue(ok_v2)
+        self.assertEqual([p.name for p in Path(tmpdir).iterdir()], ["FhetaUpdateMod_1.py"])
+        self.assertEqual(expected_file.read_text(encoding="utf-8"), v2_ok_source)
+        self.assertEqual(await simulate_restart_and_run_cmd(), "v2")
+
+        # 4. ScamDetectionError raised during register_module (before instance is bound)
+        #    must NOT fail with UnboundLocalError
+        scam_err = self.namespace["ScamDetectionError"]("scam")
+        answer = AsyncMock()
+        self.namespace["utils"] = SimpleNamespace(
+            iter_attrs=lambda obj: [],
+            answer=answer,
+            escape_html=html.escape,
+        )
+        external.strings["scam_module"] = "scam {name} {prefix}"
+        external.get_prefix = Mock(return_value=".")
+        with patch.object(
+            self.registry, "register_module", AsyncMock(side_effect=scam_err)
+        ):
+            result_scam = await external.load_module(
+                v2_ok_source,
+                SimpleNamespace(),
+                name="ScamProbe",
+                origin="fheta://test/scam",
+                save_fs=True,
+                did_requires=True,
+                did_packages=True,
+            )
+        self.assertFalse(result_scam)
+        answer.assert_awaited_once()
+        self.assertIn("ScamProbe", answer.call_args.args[1])
+
+    async def test_case_sensitive_find_spec_for_pil_and_internal_requires(self):
+        self.assertIsNotNone(importlib.util.find_spec("PIL"))
+
+        resolve = self.namespace["resolve_missing_requirement"]
+        # Direct unit tests for resolve_missing_requirement
+        self.assertEqual(
+            resolve(ModuleNotFoundError("No module named 'PIL'", name="PIL")),
+            "Pillow",
+        )
+        self.assertIsNone(
+            resolve(
+                ModuleNotFoundError(
+                    "No module named 'PIL.MissingSub'", name="PIL.MissingSub"
+                )
+            )
+        )
+        with patch("importlib.util.find_spec", return_value=None):
+            self.assertEqual(
+                resolve(
+                    ModuleNotFoundError(
+                        "No module named 'PIL.MissingSub'", name="PIL.MissingSub"
+                    )
+                ),
+                "Pillow",
+            )
+        self.assertIsNone(
+            resolve(
+                ModuleNotFoundError(
+                    "No module named 'herokutl.missing'", name="herokutl.missing"
+                )
+            )
+        )
+        self.assertIsNone(
+            resolve(ImportError("cannot import name 'x' from 'PIL'", name="PIL"))
+        )
+
+        # 1. register_module (_exec_module) with # requires: somepkg + PIL.DefinitelyMissingSubmodule:
+        #    install_requirements must NOT receive "Pillow"
+        install_reqs = AsyncMock(return_value=False)
+        self.registry.lookup = Mock(
+            return_value=SimpleNamespace(install_requirements=install_reqs)
+        )
+        pil_with_req = (
+            "# requires: somepkg\n"
+            "import PIL.DefinitelyMissingSubmodule\n"
+            "from _ratko_lifecycle_stub import Module\n"
+            "class PilSubmodReqMod(Module): pass\n"
+        )
+        spec1 = importlib.machinery.ModuleSpec(
+            self.name, self.StringLoader(pil_with_req, "<test>")
+        )
+        with self.assertRaises(ModuleNotFoundError):
+            await self.registry.register_module(spec1, self.name)
+        install_reqs.assert_awaited_once_with(["somepkg"])
+        self.assertNotIn("Pillow", install_reqs.call_args.args[0])
+
+        # 2. register_module (_exec_module) with invalid # requires: + PIL.DefinitelyMissingSubmodule:
+        #    install_requirements must NOT be called at all
+        install_reqs.reset_mock()
+        pil_no_valid_req = (
+            "# requires: --invalid-flag\n"
+            "import PIL.DefinitelyMissingSubmodule\n"
+            "from _ratko_lifecycle_stub import Module\n"
+            "class PilSubmodNoValidReqMod(Module): pass\n"
+        )
+        spec2 = importlib.machinery.ModuleSpec(
+            self.name, self.StringLoader(pil_no_valid_req, "<test>")
+        )
+        with self.assertRaises(ModuleNotFoundError):
+            await self.registry.register_module(spec2, self.name)
+        install_reqs.assert_not_awaited()
+
+        # 3. register_module (_exec_module) with # requires: somepkg + missing internal symbol:
+        #    install_requirements must NOT be called at all
+        install_reqs.reset_mock()
+        internal_with_req = (
+            "# requires: somepkg\n"
+            "from herokutl.tl.functions.channels import _DefinitelyMissingReq\n"
+            "from _ratko_lifecycle_stub import Module\n"
+            "class InternalWithReqMod(Module): pass\n"
+        )
+        spec3 = importlib.machinery.ModuleSpec(
+            self.name, self.StringLoader(internal_with_req, "<test>")
+        )
+        with self.assertRaises(ImportError):
+            await self.registry.register_module(spec3, self.name)
+        install_reqs.assert_not_awaited()
+
+        # 4. LoaderMod.load_module with import PIL.DefinitelyMissingSubmodule:
+        #    returns False and does NOT await install_requirements (does NOT try to install Pillow)
+        external = self.make_external_loader()
+        external.install_requirements = AsyncMock(return_value=True)
+        external.strings["requirements_installing"] = "installing {}"
+        external.strings["requirements_failed"] = "req failed"
+        external.config["command_emoji"] = "•"
+
+        result_pil = await external.load_module(
+            "import PIL.DefinitelyMissingSubmodule\n"
+            "from _ratko_lifecycle_stub import Module\n"
+            "class BadPilSubmodMod(Module): pass",
+            None,
+            name=self.name,
+            save_fs=False,
+            did_requires=True,
+            did_packages=True,
+        )
+        self.assertFalse(result_pil)
+        external.install_requirements.assert_not_awaited()
+
+        # 5. LoaderMod.load_module with # requires: somepkg (did_requires=True) +
+        #    PIL.DefinitelyMissingSubmodule must NOT trigger duplicate install_requirements
+        install_reqs.reset_mock()
+        external.install_requirements.reset_mock()
+        result_pil_req = await external.load_module(
+            "# requires: somepkg\n"
+            "import PIL.DefinitelyMissingSubmodule\n"
+            "from _ratko_lifecycle_stub import Module\n"
+            "class BadPilWithReqMod(Module): pass",
+            None,
+            name=self.name,
+            save_fs=False,
+            did_requires=True,
+            did_packages=True,
+        )
+        self.assertFalse(result_pil_req)
+        external.install_requirements.assert_not_awaited()
+        install_reqs.assert_not_awaited()
+
+        # 6. Case-insensitive deduplication in _exec_module:
+        #    # requires: pillow + missing top-level PIL must not duplicate ["pillow", "Pillow"]
+        install_reqs.reset_mock()
+        pil_dedup_src = (
+            "# requires: pillow\n"
+            "raise ModuleNotFoundError(\"No module named 'PIL'\", name='PIL')\n"
+        )
+        spec_dedup = importlib.machinery.ModuleSpec(
+            self.name, self.StringLoader(pil_dedup_src, "<test>")
+        )
+        with self.assertRaises(ModuleNotFoundError):
+            await self.registry.register_module(spec_dedup, self.name)
+        install_reqs.assert_awaited_once_with(["pillow"])
 
 
 class InlineWaitTest(unittest.IsolatedAsyncioTestCase):
