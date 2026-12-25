@@ -455,7 +455,6 @@ test:
   debugging_disabled: "<tg-emoji emoji-id=5332533929020761310>✅</tg-emoji> <b>Debug mode disabled</b>"
   send_anyway: "📤 sudo force send"
   cancel: "🚫 ^C"
-  stop_ub_confirm: "Your {} daemon will be systemctl stop'd, proceed?"
   logs_cleared: "🗑 <b>Logs flushed</b>"
   _cmd_doc_clearlogs: "rm logs"
   _cmd_doc_debugmod: "[module] - Hot-reload debugging"
@@ -481,7 +480,6 @@ updater:
   no_update: "<tg-emoji emoji-id=5465496001856950230>🌟</tg-emoji> <b>Up to date. git pull --force?</b>"
   cancel: "🚫 ^C"
   full_success: "<tg-emoji emoji-id=6028215594707324419>👍</tg-emoji> <b>Boot complete! {}</b>\n<i>Total Runtime: {}s</i>"
-  ub_stop: "{emoji} Process SIGSTOP"
   full_fail: "<tg-emoji emoji-id=5210952531676504517>❌</tg-emoji> <b>Boot error! {}</b>\n<i>Runtime: {}s\nFailed imports: {}</i>"
   secure_boot_complete: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>Safe Mode Active! {}</b>\n<i>Runtime: {}s</i>"
   secure_boot_fail: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>Safe Mode Error! {}</b>\n<i>Runtime: {}s\nFailed imports: {}</i>"
@@ -510,8 +508,6 @@ updater:
 
   _cmd_doc_autoupdate: Toggle automatic update daemon
   _cmd_doc_changelog: Print last major update changelog
-  _cmd_doc_ubstop: Stop userbot process
-  stop_ub_confirm: '{} <b>process will be stopped. Confirm?</b>'
 api_protection:
   name: "APILimiter"
   warning: "⚠️ <b>WARNING!</b>\n\nRate Limit Exceeded. Process suspended for {}s to prevent API ban. See logs. \n\nUse <code>{prefix}suspend_api_protect</code> &lt;sec&gt; to override."

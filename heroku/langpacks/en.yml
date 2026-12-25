@@ -522,9 +522,7 @@ updater:
   update_confirm: "<tg-emoji emoji-id=5382187118216879236>❓</tg-emoji> <b>Are you sure you want to update?\n\n<a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a> ⤑ <a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a></b>"
   no_update: "<tg-emoji emoji-id=5465496001856950230>🌟</tg-emoji> <b>You are on the latest version, pull updates anyway?</b>"
   cancel: "🚫 Cancel"
-  stop_ub_confirm: "Your {} will be stopped, are you sure?"
   full_success: "<tg-emoji emoji-id=6028215594707324419>👍</tg-emoji> <b>Userbot is fully loaded! {}</b>\n<i>Full restart took {}s</i>"
-  ub_stop: "Your {emoji} has been stopped"
   full_fail: "<tg-emoji emoji-id=5210952531676504517>❌</tg-emoji> <b>Userbot is fully loaded, but an error occurred! {}</b>\n<i>Full restart took {}s\nFailed to load {} modules</i>"
   secure_boot_complete: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>Secure boot completed! {}</b>\n<i>Restart took {}s</i>"
   secure_boot_fail: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>Secure boot completed, but an error occurred! {}</b>\n<i>Restart took {}s\nFailed to load {} modules</i>"
@@ -553,7 +551,6 @@ updater:
 
   _cmd_doc_autoupdate: Toggle automatic updates
   _cmd_doc_changelog: Show changelog of the last major update
-  _cmd_doc_ubstop: Stop your userbot
 api_protection:
   name: "APILimiter"
   warning: "⚠️ <b>WARNING!</b>\n\nYour account exceeded the limit of requests, specified in config. In order to prevent Telegram API Flood, userbot has been <b>fully frozen</b> for {} seconds. Further info is provided in attached file. \n\nIt is recommended to get help in <code>{prefix}support</code> group!\n\nIf you think, that it is an intended behavior, then wait until userbot gets unlocked and next time, when you will be going to perform such an operation, use <code>{prefix}suspend_api_protect</code> &lt;time in seconds&gt;"

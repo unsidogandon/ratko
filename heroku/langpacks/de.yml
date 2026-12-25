@@ -456,7 +456,6 @@ updater:
   installing: "<tg-emoji emoji-id=5208622108191506906>🕗</tg-emoji> <b>Updates werden installiert...</b>"
   success: "<tg-emoji emoji-id=5208661316947955396>⏱</tg-emoji> <b>Neustart erfolgreich! {}</b>\n<i>Die Module werden jedoch noch geladen...</i>\n<i>Der Neustart dauerte {} Sekunden</i>"
   full_success: "<tg-emoji emoji-id=6028215594707324419>👍</tg-emoji> <b>Der Userbot ist vollständig geladen! {}</b>\n<i>Der vollständige Neustart dauerte {} Sekunden.</i>"
-  ub_stop: "Dein {} wurde gestoppt!"
   full_fail: "<tg-emoji emoji-id=5210952531676504517>❌</tg-emoji> <b>Der Userbot ist vollständig geladen, aber ein Fehler ist aufgetreten! {}</b>\n<i>Der vollständige Neustart dauerte {} Sekunden\n{} Module konnten nicht geladen werden</i>"
   secure_boot_complete: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>Sicherer Start abgeschlossen! {}</b>\n<i>Der Neustart dauerte {} Sekunden</i>"
   secure_boot_fail: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>Sicherer Start abgeschlossen, aber ein Fehler ist aufgetreten! {}</b>\n<i>Der Neustart dauerte {} Sekunden\n{} Module konnten nicht geladen werden</i>"
@@ -468,7 +467,6 @@ updater:
   update_confirm: "<tg-emoji emoji-id=5382187118216879236>❓</tg-emoji> <b>Bist du sicher, dass du aktualisieren möchtest?\n\n<a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a> ⤑ <a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a></b>"
   no_update: "<tg-emoji emoji-id=5465496001856950230>🌟</tg-emoji> <b>Du hast bereits die neueste Version. Möchtest du trotzdem ein Update erzwingen?</b>"
   cancel: "🚫 Abbrechen"
-  stop_ub_confirm: "Dein {} wird gestoppt, bist du sicher?"
   _cls_doc: "Aktualisiert den Userbot"
   invalid_args: "<tg-emoji emoji-id=5210952531676504517>🚫</tg-emoji> <b>Sie müssen die Anzahl der Commits angeben, die zurückgesetzt werden sollen!</b>"
   rollback_too_far: "<tg-emoji emoji-id=5210952531676504517>🚫</tg-emoji> <b>Du rollst zu weit zurück!</b>"
@@ -495,7 +493,6 @@ updater:
   name: Updater
   _cmd_doc_autoupdate: Automatische Updates umschalten
   _cmd_doc_changelog: Changelog des letzten großen Updates anzeigen
-  _cmd_doc_ubstop: Userbot stoppen
 api_protection:
   warning: "⚠️ <b>ACHTUNG!</b>\n\nDas Konto hat die in der Konfiguration angegebenen Anfrageratenlimits überschritten. Um Telegram API-Fluten zu vermeiden, wurde der Userbot <b>vollständig eingefroren</b> für {} Sekunden. Weitere Informationen befinden sich in der beigefügten Datei unten. \n\nEs wird empfohlen, die Hilfe der <code>{prefix}support</code> Gruppe in Anspruch zu nehmen!\n\nWenn du davon ausgehst, dass dies ein geplantes Verhalten des Userbots ist, warte einfach, bis der Timer abläuft, und beim nächsten Mal, wenn du eine ressourcenintensive Aufgabe planst, benutze <code>{prefix}suspend_api_protect</code> Zeit in Sekunden"
   args_invalid: "<tg-emoji emoji-id=5210952531676504517>🚫</tg-emoji> <b>Ungültige Argumente</b>"
@@ -655,8 +652,8 @@ loader:
   _cmd_doc_ml: <module> - Modul als Datei senden
   result: "<tg-emoji emoji-id=5337183664630709422>🔎</tg-emoji> <b>Suchergebnis für</b> <code>{query}</code>\n\n<tg-emoji emoji-id=5258270535710317499>📦</tg-emoji> <b>{name}</b> von <b>{dev}</b>\n<tg-emoji emoji-id=5879813604068298387>ℹ️</tg-emoji> <i>{cls_doc}</i>\n<tg-emoji emoji-id=5372981976804366741>🤖</tg-emoji> <b>Befehle:</b>\n{commands}\n\n<tg-emoji emoji-id=5188377234380954537>🪐</tg-emoji> <code>{prefix}dlmod {mhash}</code>"
   finding_module_in_repos: <tg-emoji emoji-id=5188377234380954537>🪐</tg-emoji> <b>Suche Modul in Repositories...</b>
-  modules_unloaded: <tg-emoji emoji-id=5118861066981344121>✅</tg-emoji> <b>Entladene Module:</b> {}
-  modules_not_unloaded: <tg-emoji emoji-id=5210952531676504517>🚫</tg-emoji> <b>Nicht entladen:</b> {}
+  modules_unloaded: "<tg-emoji emoji-id=5784993237412351403>✅</tg-emoji> <b>{unloaded_num} Module entladen:</b>\n<blockquote expandable>{unloaded}</blockquote>"
+  modules_not_unloaded: "<tg-emoji emoji-id=5253780051471642059>❌</tg-emoji> <b>Konnte {not_unloaded} Module nicht entladen.</b>\n<blockquote expandable>{errors}</blockquote>"
   not_subscribed: <tg-emoji emoji-id=5210952531676504517>🚫</tg-emoji> <b>Du musst zuerst den Kanal des Moduls abonnieren</b>
 translations:
   lang_saved: "{} <b>Sprache gespeichert!</b>"

@@ -575,19 +575,25 @@ class CommandDispatcher:
             return False
 
         if message.is_channel and message.edit_date and not message.is_group:
-            async for event in self._client.iter_admin_log(
+            matched = False
+            async for log_event in self._client.iter_admin_log(
                 chat_id,
                 limit=10,
                 edit=True,
             ):
-                if event.action.prev_message.id == message.id:
-                    if event.user_id != self._client.tg_id:
+                prev_message = getattr(
+                    getattr(log_event, "action", None), "prev_message", None
+                )
+                if prev_message is not None and prev_message.id == message.id:
+                    if log_event.user_id != self._client.tg_id:
                         logger.debug("Ignoring edit in channel")
                         return False
 
+                    matched = True
                     break
 
-            return False
+            if not matched:
+                return False
 
         _cmd_offset = len(prefix) + len(_cmd) - len(_cmd.strip())
         filter_event = type(event).__new__(type(event))

@@ -1003,23 +1003,41 @@ class UpdaterMod(loader.Module):
             except Exception:
                 logger.warning("Failed to delete restart message", exc_info=True)
 
+    @staticmethod
+    def _parse_rollback_commits(value: typing.Any) -> int | None:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            raw = value.strip()
+            if raw and raw.isascii() and raw.isdigit() and len(raw) <= 4:
+                return int(raw)
+        return None
+
     @loader.command()
     async def rollback(self, message: Message):
-        if not (args := utils.get_args_raw(message)).isdigit():
+        if version.NO_GIT:
+            await utils.answer(
+                message,
+                "<b>Git disabled via --no-git.</b>",
+            )
+            return
+
+        commits = self._parse_rollback_commits(utils.get_args_raw(message))
+        if commits is None or commits < 1:
             await utils.answer(message, self.strings["invalid_args"])
             return
-        if int(args) > 10:
+        if commits > 10:
             await utils.answer(message, self.strings["rollback_too_far"])
             return
         await self.inline.form(
             message=message,
-            text=self.strings["rollback_confirm"].format(num=args),
+            text=self.strings["rollback_confirm"].format(num=commits),
             reply_markup=[
                 [
                     {
                         "text": "✅",
                         "callback": self.rollback_confirm,
-                        "args": [args],
+                        "args": [commits],
                         "style": "success",
                     }
                 ],
@@ -1033,47 +1051,68 @@ class UpdaterMod(loader.Module):
             ],
         )
 
-    async def rollback_confirm(self, call: InlineCall, number: int):
-        await utils.answer(call, self.strings["rollback_process"].format(num=number))
-        utils.ensure_child_watcher()
-        await asyncio.create_subprocess_shell(
-            f"git reset --hard HEAD~{number}", stdout=asyncio.subprocess.PIPE
-        )
-        await self.restart_common(call)
-
-    async def ubstop_func(self, call: Message | InlineCall):
-        await utils.answer(
-            call,
-            self.strings["ub_stop"].format(emoji=utils.get_platform_emoji()),
-        )
-
-        exit()
-
-    @loader.command()
-    async def ubstop(self, message: Message):
-        """| stops your userbot"""
-
-        args = utils.get_args(message)
-        if "-f" in args or "--force" in args:
-            await self.ubstop_func(message)
+    async def rollback_confirm(self, call: InlineCall, number: int | str):
+        if version.NO_GIT:
+            await utils.answer(
+                call,
+                "<b>Git disabled via --no-git.</b>",
+            )
             return
 
-        await self.inline.form(
-            message=message,
-            text=self.strings["stop_ub_confirm"].format(
-                utils.get_platform_emoji()
-                if self.client.heroku_me.premium
-                else "Ratko"
-            ),
-            reply_markup=[
-                [
-                    {
-                        "text": "✅",
-                        "callback": self.ubstop_func,
-                        "style": "primary",
-                    },
-                ],
-                [{"text": "❌", "action": "close", "style": "primary"}],
-            ],
-            silent=True,
-        )
+        commits = self._parse_rollback_commits(number)
+        if commits is None or commits < 1:
+            await utils.answer(call, self.strings["invalid_args"])
+            return
+        if commits > 10:
+            await utils.answer(call, self.strings["rollback_too_far"])
+            return
+
+        await utils.answer(call, self.strings["rollback_process"].format(num=commits))
+        utils.ensure_child_watcher()
+        repo_root = Path(version.__file__).resolve().parent.parent
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "git",
+                "reset",
+                "--hard",
+                f"HEAD~{commits}",
+                cwd=repo_root,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.communicate(), timeout=5)
+                logger.error("Git rollback timed out after 30s (HEAD~%s)", commits)
+                await utils.answer(
+                    call,
+                    "<b>Rollback failed:</b> <code>git reset timed out</code>",
+                )
+                return
+        except Exception as e:
+            logger.exception("Git rollback failed to start")
+            await utils.answer(
+                call,
+                f"<b>Rollback failed:</b> <code>{utils.escape_html(str(e))}</code>",
+            )
+            return
+
+        if proc.returncode != 0:
+            err_text = (stderr or stdout or b"").decode(errors="replace").strip()
+            logger.error(
+                "Git rollback failed (exit code %s): %s",
+                proc.returncode,
+                err_text,
+            )
+            detail = err_text or f"git exited with code {proc.returncode}"
+            await utils.answer(
+                call,
+                f"<b>Rollback failed:</b> <code>{utils.escape_html(detail)}</code>",
+            )
+            return
+
+        await self.restart_common(call)

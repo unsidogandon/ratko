@@ -479,9 +479,7 @@ updater:
   update_confirm: "<tg-emoji emoji-id=5382187118216879236>❓</tg-emoji> <b>R u 5ur3 u w4n7 2 upd473?\n\n<a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a> ⤑ <a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a></b>"
   no_update: "<tg-emoji emoji-id=5465496001856950230>🌟</tg-emoji> <b>U r 0n 7h3 l47357 v3r510n, pull upd4735 4nyw4y?</b>"
   cancel: "🚫 C4nc3l"
-  stop_ub_confirm: "Y0ur {} w1ll b3 570pp3d, 4r3 y0u 5ur3?"
   full_success: "<tg-emoji emoji-id=6028215594707324419>👍</tg-emoji> <b>Us3rb07 15 fully l04d3d! {}</b>\n<i>Full r3574r7 700k {}s</i>"
-  ub_stop: "Ur {emoji} h45 b33n 570pp3d"
   full_fail: "<tg-emoji emoji-id=5210952531676504517>❌</tg-emoji> <b>Us3rb07 15 fully l04d3d, bu7 4n 3rr0r 0ccurr3d! {}</b>\n<i>Full r3574r7 700k {}s\nF41l3d 2 l04d {} m0d5</i>"
   secure_boot_complete: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>S3cur3 b007 c0mpl373d! {}</b>\n<i>R3574r7 700k {}s</i>"
   secure_boot_fail: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>S3cur3 b007 c0mpl373d, bu7 4n 3rr0r 0ccurr3d! {}</b>\n<i>R3574r7 700k {}s\nF41l3d 2 l04d {} m0d5</i>"
@@ -510,7 +508,6 @@ updater:
 
   _cmd_doc_autoupdate: 70ggl3 4u70m471c upd4735
   _cmd_doc_changelog: 5h0w ch4ng3l0g 0f 7h3 l457 m4j0r upd473
-  _cmd_doc_ubstop: 570p y0ur u53rb07
 api_protection:
   name: "4P1L1m173r"
   warning: "⚠️ <b>W4RN1NG!</b>\n\nUr 4cc 3xc33d3d 7h3 l1m17 0f r3qu3575, sp3c1f13d 1n c0nf1g. 1n 0rd3r 2 pr3v3n7 T3l3gr4m 4P1 Fl00d, u53rb07 h45 b33n <b>fully fr0z3n</b> 4 {} s3c5. Fur7h3r 1nf0 15 pr0v1d3d 1n 4774ch3d f1l3. \n\n17 15 r3c0mm3nd3d 2 g37 h3lp 1n <code>{prefix}support</code> gr0up!\n\n1f u 7h1nk, 7h47 17 15 4n 1n73nd3d b3h4v10r, 7h3n w417 un71l u53rb07 g375 unl0ck3d & n3x7 71m3, wh3n u w1ll b3 g01ng 2 p3rf0rm such 4n 0p, u53 <code>{prefix}suspend_api_protect</code> &lt;time in seconds&gt;"

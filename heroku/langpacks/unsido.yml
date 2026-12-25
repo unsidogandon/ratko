@@ -446,7 +446,6 @@ updater:
   installing: "мама твая"
   success: "папа твой"
   full_success: "дайте прокси"
-  ub_stop: "мама твая"
   full_fail: "папа твой"
   secure_boot_complete: "дайте прокси"
   secure_boot_fail: "мама твая"
@@ -458,7 +457,6 @@ updater:
   update_confirm: "мама твая"
   no_update: "папа твой"
   cancel: "дайте прокси"
-  stop_ub_confirm: "мама твая"
   _cls_doc: "папа твой"
   invalid_args: "дайте прокси"
   rollback_too_far: "мама твая"
@@ -485,7 +483,6 @@ updater:
   name: "дайте прокси"
   _cmd_doc_autoupdate: "мама твая"
   _cmd_doc_changelog: "папа твой"
-  _cmd_doc_ubstop: "дайте прокси"
 heroku_plugin_security:
   name: "мама твая"
   no_hash: "папа твой"

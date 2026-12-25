@@ -456,7 +456,6 @@ updater:
   installing: "<tg-emoji emoji-id=5208622108191506906>🕗</tg-emoji> <b>Ставлю обнову...</b>"
   success: "<tg-emoji emoji-id=5208661316947955396>⏱</tg-emoji> <b>Ребут успешный! {}</b>\n<i>Модули еще грузятся...</i>\n<i>Заняло {} сек</i>"
   full_success: "<tg-emoji emoji-id=6028215594707324419>👍</tg-emoji> <b>Фулл загрузка! {}</b>\n<i>Всего заняло {} сек.</i>"
-  ub_stop: "Твоя {emoji} стопнулась!"
   full_fail: "<tg-emoji emoji-id=5210952531676504517>❌</tg-emoji> <b>Юзербот фулл загрузился, но что-то пошло не так! {}</b>\n<i>Ребут занял {} сек\n{} модулей не загрузилось</i>"
   secure_boot_complete: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>Сейф бут все! {}</b>\n<i>Заняло {} сек</i>"
   secure_boot_fail: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>Сейф бут все, но что-то пошло не так! {}</b>\n<i>Заняло {} сек\n{} модулей не загрузилось</i>"
@@ -468,7 +467,6 @@ updater:
   update_confirm: "<tg-emoji emoji-id=5382187118216879236>❓</tg-emoji> <b>Обновляемся?\n\n<a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a> ⤑ <a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a></b>"
   no_update: "<tg-emoji emoji-id=5465496001856950230>🌟</tg-emoji> <b>У тебя ласт версия. Все равно обновить?</b>"
   cancel: "🚫 Не надо"
-  stop_ub_confirm: "твой {} остановится, ты уверен ваще?"
   _cls_doc: "Обновлялка"
   invalid_args: "<tg-emoji emoji-id=5210952531676504517>🚫</tg-emoji> <b>Сколько коммитов откатить то?</b>"
   rollback_too_far: "<tg-emoji emoji-id=5210952531676504517>🚫</tg-emoji> <b>Куда так далеко откатываешь!</b>"
@@ -495,7 +493,6 @@ updater:
   name: Updater
   _cmd_doc_autoupdate: Включить/выключить автоапдейты
   _cmd_doc_changelog: Показать changelog последнего большого апдейта
-  _cmd_doc_ubstop: Остановить юзербота
 api_protection:
   warning: "⚠️ <b>ЭЭЭ СТОПЭ!</b>\n\nТы превысил лимиты запросов. Чтоб телега не дала спамбан, юзербот <b>ушел в фриз</b> на {} секунд. Инфа в файле. \n\nИди в <code>{prefix}support</code> поплачь!\n\nЕсли так и надо, жди таймер, а потом юзай <code>{prefix}suspend_api_protect</code> &lt;секунды&gt;"
   args_invalid: "<tg-emoji emoji-id=5210952531676504517>🚫</tg-emoji> <b>Аргументы кривые</b>"

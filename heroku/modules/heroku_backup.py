@@ -427,15 +427,18 @@ class HerokuBackupMod(loader.Module):
     @loader.command()
     async def set_backup_period(self, message: Message):
         """[time] | set your backup bd period"""
+        args = utils.get_args_raw(message).strip()
         if (
-            not (args := utils.get_args_raw(message))
+            not args
+            or not args.isascii()
             or not args.isdigit()
-            or int(args) not in range(200)
+            or len(args) > 4
+            or (hours := int(args)) not in range(200)
         ):
             await utils.answer(message, self.strings["invalid_args"])
             return
 
-        if not int(args):
+        if not hours:
             self.set("period", "disabled")
             self._notify_schedule_changed()
             await utils.answer(
@@ -444,7 +447,7 @@ class HerokuBackupMod(loader.Module):
             )
             return
 
-        period = int(args) * 60 * 60
+        period = hours * 60 * 60
         self.set("period", period)
         self.set("last_backup", round(time.time()))
         self._notify_schedule_changed(start_loop=True)

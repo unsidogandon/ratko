@@ -479,9 +479,7 @@ updater:
   update_confirm: "<tg-emoji emoji-id=5382187118216879236>❓</tg-emoji> <b>本当にアップデートしますか？\n\n<a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a> ⤑ <a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a></b>"
   no_update: "<tg-emoji emoji-id=5465496001856950230>🌟</tg-emoji> <b>最新バージョンですが、とにかくアップデートを取得しますか？</b>"
   cancel: "🚫 キャンセル"
-  stop_ub_confirm: "あなたの {} は停止されました。本当によろしいですか？"
   full_success: "<tg-emoji emoji-id=6028215594707324419>👍</tg-emoji> <b>ユーザーボットが完全に読み込まれました！ {}</b>\n<i>完全な再起動に {}秒かかりました</i>"
-  ub_stop: "{emoji} は停止されました"
   full_fail: "<tg-emoji emoji-id=5210952531676504517>❌</tg-emoji> <b>ユーザーボットは完全に読み込まれましたが、エラーが発生しました！ {}</b>\n<i>完全な再起動に {}秒かかりました\n{} 個のモジュールを読み込めませんでした</i>"
   secure_boot_complete: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>セキュアブートが完了しました！ {}</b>\n<i>再起動に {}秒かかりました</i>"
   secure_boot_fail: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>セキュアブートが完了しましたが、エラーが発生しました！ {}</b>\n<i>再起動に {}秒かかりました\n{} 個のモジュールを読み込めませんでした</i>"
@@ -510,7 +508,6 @@ updater:
 
   _cmd_doc_autoupdate: 自動更新を切り替え
   _cmd_doc_changelog: 最後のメジャーアップデートの changelog を表示
-  _cmd_doc_ubstop: ユーザーボットを停止
 api_protection:
   name: "APILimiter"
   warning: "⚠️ <b>警告！</b>\n\nあなたのアカウントは設定で指定されたリクエスト制限を超えました。Telegram API フラッドを防ぐため、ユーザーボットは {} 秒間<b>完全に凍結</b>されました。詳細情報は添付ファイルに記載されています。\n\n<code>{prefix}support</code> グループで助けを求めることをお勧めします！\n\nこれが意図された動作であると思う場合は、ユーザーボットのロックが解除されるまで待ち、次回同様の操作を行う際は <code>{prefix}suspend_api_protect</code> &lt;秒数&gt; を使用してください"

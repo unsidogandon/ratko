@@ -1486,6 +1486,10 @@ class LoaderMod(loader.Module):
         raw_list = re.split(r"[,\n]", args)
         modules = [m.strip() for m in raw_list if m.strip()]
 
+        if not modules:
+            await utils.answer(message, self.strings["no_class"])
+            return
+
         if len(modules) == 1:
             if not self.lookup(modules[0]):
                 suggestions = self._get_unload_suggestions(modules[0])
@@ -1523,7 +1527,7 @@ class LoaderMod(loader.Module):
             errors = []
             msg = ""
             for module in modules:
-                status = await self.unload_module(module)
+                status = await self.unload_module(module, force=force)
                 if "❌" in status or "🚫" in status or "😖" in status:
                     if "💡" in status:
                         status = status.split("<code>")[0]
@@ -1633,24 +1637,56 @@ class LoaderMod(loader.Module):
 
         if force and worked:
             try:
+                protected_owners = set()
+                for loaded_obj in (
+                    *(getattr(self.allmodules, "modules", ()) or ()),
+                    *(getattr(self.allmodules, "libraries", ()) or ()),
+                ):
+                    cls_name = getattr(loaded_obj.__class__, "__name__", "")
+                    if isinstance(cls_name, str) and cls_name:
+                        protected_owners.add(cls_name.lower())
+                        if self._is_core_module(loaded_obj) and cls_name.endswith("Mod"):
+                            base_core = cls_name[:-3].lower()
+                            if base_core:
+                                protected_owners.add(base_core)
+                    pub_name = getattr(loaded_obj, "name", None)
+                    if isinstance(pub_name, str) and pub_name:
+                        protected_owners.add(pub_name.lower())
+
+                candidates = set()
+                for mod_name in worked:
+                    if not isinstance(mod_name, str) or not mod_name:
+                        continue
+                    base = mod_name[:-3] if mod_name.endswith("Mod") else mod_name
+                    for cand in (mod_name.lower(), base.lower()):
+                        if cand:
+                            candidates.add(cand)
+
                 for key in list(self._db.keys()):
                     if not isinstance(key, str):
                         continue
                     low = key.lower()
-                    for mod_name in worked:
-                        base = mod_name[:-3] if mod_name.endswith("Mod") else mod_name
-                        candidates = {mod_name.lower(), base.lower()}
-                        if any(
-                            low == c
-                            or low.startswith(c + ".")
-                            or low.startswith(c + "_")
-                            or c in low
-                            for c in candidates
-                        ):
-                            try:
-                                del self._db[key]
-                            except Exception:
-                                pass
+                    if low in {"heroku", "ratko"} or low.startswith(
+                        ("heroku.", "ratko.", "heroku_", "ratko_")
+                    ):
+                        continue
+                    if any(
+                        low == owner
+                        or low.startswith(owner + ".")
+                        or low.startswith(owner + "_")
+                        for owner in protected_owners
+                    ):
+                        continue
+                    if any(
+                        low == c
+                        or low.startswith(c + ".")
+                        or low.startswith(c + "_")
+                        for c in candidates
+                    ):
+                        try:
+                            del self._db[key]
+                        except Exception:
+                            pass
 
                 try:
                     self._db.save()

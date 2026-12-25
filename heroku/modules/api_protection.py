@@ -159,18 +159,30 @@ class APIRatelimiterMod(loader.Module):
             ),
         )
 
+    def _sync_forbidden_methods(self):
+        client = getattr(self, "_client", None)
+        if client is None:
+            return
+
+        constructors = [
+            CONSTRUCTORS[name]
+            for name in (self.config["forbidden_methods"] or ())
+            if name in CONSTRUCTORS
+        ]
+        if hasattr(client, "set_forbidden_constructors"):
+            client.set_forbidden_constructors(constructors)
+        else:
+            client.forbid_constructors(constructors)
+
+    def config_complete(self):
+        self._sync_forbidden_methods()
+
     async def client_ready(self):
+        self._sync_forbidden_methods()
         asyncio.ensure_future(self._install_protection())
 
-    async def on_forbidden_methods_update(self):
-        self._client.forbid_constructors(
-            list(
-                map(
-                    lambda x: CONSTRUCTORS[x],
-                    self.config["forbidden_methods"],
-                )
-            )
-        )
+    def on_forbidden_methods_update(self):
+        self._sync_forbidden_methods()
 
     async def _install_protection(self):
         await asyncio.sleep(30)  # Restart lock
@@ -274,12 +286,19 @@ class APIRatelimiterMod(loader.Module):
 
     @loader.command()
     async def suspend_api_protect(self, message: Message):
-        if not (args := utils.get_args_raw(message)) or not args.isdigit():
+        args = utils.get_args_raw(message).strip()
+        if (
+            not args
+            or not args.isascii()
+            or not args.isdigit()
+            or len(args) > 10
+        ):
             await utils.answer(message, self.strings["args_invalid"])
             return
 
-        self._suspend_until = time.perf_counter() + int(args)
-        await utils.answer(message, self.strings["suspended_for"].format(args))
+        seconds = int(args)
+        self._suspend_until = time.perf_counter() + seconds
+        await utils.answer(message, self.strings["suspended_for"].format(seconds))
 
     @loader.command()
     async def api_fw_protection(self, message: Message):

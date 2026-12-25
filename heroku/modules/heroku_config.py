@@ -653,12 +653,13 @@ class HerokuConfigMod(loader.Module):
         obj_type: bool | str = False,
     ):
         try:
-            if value in self.lookup(mod).config._config[option].value:
-                self.lookup(mod).config._config[option].value.remove(value)
+            current = list(self.lookup(mod).config[option] or [])
+            if value in current:
+                current.remove(value)
             else:
-                self.lookup(mod).config._config[option].value += [value]
+                current.append(value)
 
-            self.lookup(mod).config.reload()
+            self.lookup(mod).config[option] = current
         except loader.validators.ValidationError as e:
             await call.edit(
                 self.strings["validation_error"].format(e.args[0]),

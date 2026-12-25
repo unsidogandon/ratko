@@ -198,6 +198,8 @@ class CustomTelegramClient(TelegramClient):
             CacheRecordFullUser,
         ] = {}
 
+        self._static_forbidden_constructors: set[int] = set()
+        self._dynamic_forbidden_constructors: set[int] = set()
         self._forbidden_constructors: list[int] = []
 
         self._raw_updates_processor: None | (
@@ -1215,9 +1217,35 @@ class CustomTelegramClient(TelegramClient):
             flood_sleep_threshold,
         )
 
+    def _ensure_forbidden_sets(self):
+        if not hasattr(self, "_static_forbidden_constructors"):
+            self._static_forbidden_constructors = set(
+                getattr(self, "_forbidden_constructors", [])
+            )
+        if not hasattr(self, "_dynamic_forbidden_constructors"):
+            self._dynamic_forbidden_constructors = set()
+
+    def _rebuild_forbidden_constructors(self):
+        self._forbidden_constructors = list(
+            self._static_forbidden_constructors
+            | self._dynamic_forbidden_constructors
+        )
+
     def _internal_forbid_ctor(self, constructors: list):
-        self._forbidden_constructors.extend(constructors)
-        self._forbidden_constructors = list(set(self._forbidden_constructors))
+        self._ensure_forbidden_sets()
+        self._static_forbidden_constructors.update(constructors)
+        self._rebuild_forbidden_constructors()
+
+    def set_forbidden_constructors(self, constructors: typing.Iterable[int]):
+        """
+        Replaces dynamically configured forbidden constructors while preserving
+        any constructors forbidden via forbid_constructor(s).
+
+        :param constructors: Constructor ids to forbid dynamically
+        """
+        self._ensure_forbidden_sets()
+        self._dynamic_forbidden_constructors = set(constructors)
+        self._rebuild_forbidden_constructors()
 
     def forbid_constructor(self, constructor: int):
         """

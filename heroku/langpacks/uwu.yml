@@ -479,9 +479,7 @@ updater:
   update_confirm: "<tg-emoji emoji-id=5382187118216879236>❓</tg-emoji> <b>Awe you suwe you want to update?\n\n<a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a> ⤑ <a href=\"https://github.com/unsidogandon/ratko/commit/{}\">{}</a></b>"
   no_update: "<tg-emoji emoji-id=5465496001856950230>🌟</tg-emoji> <b>You awe on da watest vewsion, puww updates anyway?</b>"
   cancel: "🚫 Cancew"
-  stop_ub_confirm: "Youw {} wiww be stopped, awe you suwe? :3"
   full_success: "<tg-emoji emoji-id=6028215594707324419>👍</tg-emoji> <b>Usewbot is fuwwy woaded! {}</b>\n<i>Fuww westawt took {}s</i>"
-  ub_stop: "Youw {emoji} has been stopped"
   full_fail: "<tg-emoji emoji-id=5210952531676504517>❌</tg-emoji> <b>Usewbot is fuwwy woaded, but an ewwow occuwwed! {}</b>\n<i>Fuww westawt took {}s\nFaiwed to woad {} moduwes</i>"
   secure_boot_complete: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>Secuwe boot compweted! {}</b>\n<i>Westawt took {}s</i>"
   secure_boot_fail: "<tg-emoji emoji-id=5472308992514464048>🔐</tg-emoji> <b>Secuwe boot compweted, but an ewwow occuwwed! {}</b>\n<i>Westawt took {}s\nFaiwed to woad {} moduwes</i>"
@@ -510,7 +508,6 @@ updater:
 
   _cmd_doc_autoupdate: Toggwe automatic updates
   _cmd_doc_changelog: Show changewog of the wast majow update
-  _cmd_doc_ubstop: Stop youw usewbot
 api_protection:
   name: "APIWimitew"
   warning: "⚠️ <b>WAWNING!</b>\n\nYouw account exceeded da wimit of wequests, specified in config. In owdew to pwevent Tewegwam API Fwood, usewbot has been <b>fuwwy fwozen</b> fow {} seconds. Fuwdew info is pwovided in attached fiwe. \n\nIt is wecommended to get hewp in <code>{prefix}support</code> gwoup!\n\nIf you dink, dat it is an intended behaviow, den wait untiw usewbot gets unwocked and nyext time, when you wiww be going to pewfowm such an opewation, use <code>{prefix}suspend_api_protect</code> &lt;time in seconds&gt;"

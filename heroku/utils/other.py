@@ -199,14 +199,15 @@ def format_file_size(size_bytes: int) -> str:
     :param size_bytes: Size in bytes
     :return: Formatted string (e.g., '1.5 MB')
     """
-    if size_bytes == 0:
+    if size_bytes <= 0:
         return "0 B"
     size_names = ["B", "KB", "MB", "GB", "TB"]
     i = 0
-    while size_bytes >= 1024 and i < len(size_names) - 1:
-        size_bytes /= 1024.0
+    size = float(size_bytes)
+    while size >= 1024 and i < len(size_names) - 1:
+        size /= 1024.0
         i += 1
-    return ".1f"
+    return f"{size:.1f} {size_names[i]}"
 
 
 def is_url(string: str) -> bool:
