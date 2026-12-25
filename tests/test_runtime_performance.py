@@ -4,6 +4,7 @@ import ast
 import asyncio
 import base64
 import collections
+import contextlib
 import copy
 import functools
 import html
@@ -120,9 +121,11 @@ class DatabasePersistenceTest(unittest.TestCase):
         self.namespace = {
             "asyncio": asyncio,
             "collections": collections,
+            "contextlib": contextlib,
             "copy": copy,
             "json": json,
             "orjson": orjson,
+            "threading": threading,
             "time": time,
             "logger": Mock(),
             "main": SimpleNamespace(_atomic_write_text=self.writer),

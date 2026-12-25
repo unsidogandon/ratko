@@ -12,13 +12,16 @@
 
 import asyncio
 import collections
+import contextlib
 import copy
 import json
 import logging
 import os
 import re
+import threading
 import time
 import typing
+from pathlib import Path
 
 import orjson
 
@@ -93,43 +96,254 @@ class Database(dict):
         self._next_revision_call: int = 0
         self._revisions: list[bytes] = []
         self._save_scheduled: bool = False
+        self._save_handle: asyncio.Handle | None = None
         self._last_saved_data: bytes | str | None = None
         self._me: User = None
         self._redis: typing.Any = None
         self._saving_task: asyncio.Future = None
+        self._writes_blocked: bool = False
+        self._write_block_warned: bool = False
+        self._redis_dirty: bool = False
+        self._redis_save_seq: int = 0
+        self._redis_written_seq: int = 0
+        self._redis_write_lock = threading.Lock()
 
         register_exit_flusher(self._flush_pending)
 
     def __repr__(self):
         return object.__repr__(self)
 
-    def _redis_save_sync(self):
-        with self._redis.pipeline() as pipe:
-            pipe.set(
-                str(self._client.tg_id),
-                json.dumps(self, ensure_ascii=True),
+    def unblock_writes(self) -> None:
+        """Lift write protection after an explicit recovery/restore operation."""
+        self._writes_blocked = False
+        self._write_block_warned = False
+
+    def _warn_writes_blocked(self) -> None:
+        if not self._write_block_warned:
+            self._write_block_warned = True
+            logger.warning(
+                "Database writes are blocked after a load failure; "
+                "refusing to overwrite persisted data"
             )
-            pipe.execute()
+
+    @staticmethod
+    def _validate_db_schema(data: typing.Any) -> bool:
+        """Validate that parsed DB data is a dict of {str: dict} sections."""
+        if not isinstance(data, dict):
+            return False
+        for owner, section in data.items():
+            if not isinstance(owner, str) or not isinstance(section, dict):
+                return False
+            if any(not isinstance(subkey, str) for subkey in section):
+                return False
+        return True
+
+    def _backup_corrupt_file(self) -> Path | None:
+        """Preserve a corrupt local DB file as a 0o600 sibling .corrupt-* copy."""
+        db_file = getattr(self, "_db_file", None)
+        if db_file is None:
+            return None
+        db_path = Path(db_file)
+        if db_path.is_symlink():
+            logger.error("Refusing to back up symlinked database file %s", db_path)
+            return None
+
+        try:
+            raw = db_path.read_bytes()
+        except OSError:
+            logger.exception(
+                "Failed to read corrupt database file %s for backup", db_path
+            )
+            return None
+
+        timestamp = time.strftime("%Y%m%d-%H%M%S")
+        base_name = f"{db_path.name}.corrupt-{timestamp}"
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        backup_path = None
+        fd = None
+        for counter in range(1000):
+            suffix = "" if counter == 0 else f"-{counter}"
+            candidate = db_path.parent / f"{base_name}{suffix}"
+            try:
+                fd = os.open(candidate, flags, 0o600)
+                backup_path = candidate
+                break
+            except FileExistsError:
+                continue
+            except OSError:
+                logger.exception(
+                    "Failed to create corrupt database backup %s", candidate
+                )
+                return None
+
+        if fd is None or backup_path is None:
+            logger.error(
+                "Failed to allocate unique corrupt backup path for %s", db_path
+            )
+            return None
+
+        try:
+            handle = os.fdopen(fd, "wb")
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            with contextlib.suppress(OSError):
+                backup_path.unlink(missing_ok=True)
+            logger.exception(
+                "Failed to open corrupt database backup %s", backup_path
+            )
+            return None
+
+        try:
+            with handle:
+                handle.write(raw)
+                handle.flush()
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), 0o600)
+                os.fsync(handle.fileno())
+            if not hasattr(os, "fchmod"):
+                os.chmod(backup_path, 0o600)
+        except OSError:
+            with contextlib.suppress(OSError):
+                backup_path.unlink(missing_ok=True)
+            logger.exception(
+                "Failed to write corrupt database backup %s", backup_path
+            )
+            return None
+
+        if hasattr(os, "O_DIRECTORY"):
+            with contextlib.suppress(OSError):
+                directory = os.open(backup_path.parent, os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+
+        return backup_path
+
+    def _has_active_saving_task(self) -> bool:
+        task = self._saving_task
+        if task is None:
+            return False
+        done = getattr(task, "done", None)
+        if callable(done) and done():
+            return False
+        get_loop = getattr(task, "get_loop", None)
+        if callable(get_loop):
+            try:
+                if get_loop().is_closed():
+                    return False
+            except RuntimeError:
+                return False
+        return True
+
+    def _cancel_saving_task(self) -> None:
+        task = self._saving_task
+        self._saving_task = None
+        if task is None:
+            return
+        done = getattr(task, "done", None)
+        if callable(done) and done():
+            return
+        get_loop = getattr(task, "get_loop", None)
+        if callable(get_loop):
+            with contextlib.suppress(RuntimeError):
+                if get_loop().is_closed():
+                    return
+        cancel = getattr(task, "cancel", None)
+        if callable(cancel):
+            with contextlib.suppress(RuntimeError):
+                cancel()
+
+    def _cancel_save_handle(self) -> None:
+        handle = self._save_handle
+        self._save_handle = None
+        if handle is None:
+            return
+        cancel = getattr(handle, "cancel", None)
+        if callable(cancel):
+            with contextlib.suppress(RuntimeError):
+                cancel()
+
+    def _redis_save_sync(
+        self, payload: str | None = None, seq: int | None = None
+    ) -> bool:
+        if payload is None:
+            payload = json.dumps(self, ensure_ascii=True)
+        with self._redis_write_lock:
+            if seq is not None and seq < self._redis_written_seq:
+                return False
+            with self._redis.pipeline() as pipe:
+                pipe.set(str(self._client.tg_id), payload)
+                pipe.execute()
+            if seq is not None and seq > self._redis_written_seq:
+                self._redis_written_seq = seq
+            return True
 
     async def remote_force_save(self) -> bool:
         """Force save database to remote endpoint without waiting"""
         if not self._redis:
             return False
+        if self._writes_blocked:
+            self._warn_writes_blocked()
+            return False
 
-        await utils.run_sync(self._redis_save_sync)
+        self._redis_save_seq += 1
+        seq = self._redis_save_seq
+        payload = json.dumps(self, ensure_ascii=True)
+        await utils.run_sync(self._redis_save_sync, payload, seq)
+        if self._redis_save_seq == seq:
+            self._redis_dirty = False
         logger.debug("Published db to Redis")
         return True
 
     async def _redis_save(self) -> bool:
         """Save database to redis"""
-        if not self._redis:
-            return False
+        try:
+            while self._redis and not self._writes_blocked:
+                await asyncio.sleep(5)
+                if not self._redis or self._writes_blocked:
+                    return False
 
-        await asyncio.sleep(5)
-        await utils.run_sync(self._redis_save_sync)
-        logger.debug("Published db to Redis")
-        self._saving_task = None
-        return True
+                seq = self._redis_save_seq
+                payload = json.dumps(self, ensure_ascii=True)
+                await utils.run_sync(self._redis_save_sync, payload, seq)
+                if self._redis_save_seq == seq or (
+                    not self._redis_dirty
+                    and self._redis_written_seq >= self._redis_save_seq
+                ):
+                    if self._redis_save_seq == seq:
+                        self._redis_dirty = False
+                    logger.debug("Published db to Redis")
+                    return True
+                self._redis_dirty = True
+            return False
+        except Exception:
+            self._redis_dirty = True
+            logger.exception("Failed to publish db to Redis")
+            return False
+        finally:
+            get_current = getattr(asyncio, "current_task", None)
+            if callable(get_current):
+                try:
+                    current = get_current()
+                except RuntimeError:
+                    current = None
+            else:
+                current = None
+            future_type = getattr(asyncio, "Future", None)
+            if (
+                current is None
+                or self._saving_task is current
+                or future_type is None
+                or not isinstance(self._saving_task, future_type)
+            ):
+                self._saving_task = None
 
     async def redis_init(self) -> bool:
         """Init redis database"""
@@ -299,30 +513,109 @@ class Database(dict):
         """Read database and stores it in self"""
         if self._redis:
             try:
-                self._update_from_read(
-                    json.loads(
-                        self._redis.get(
-                            str(self._client.tg_id),
-                        ).decode(),
-                    ),
-                )
+                raw = self._redis.get(str(self._client.tg_id))
             except Exception:
-                logger.exception("Error reading redis database")
+                self._writes_blocked = True
+                self._write_block_warned = False
+                logger.exception(
+                    "Error reading redis database; blocking writes to prevent data loss"
+                )
+                return
+
+            if raw is None:
+                logger.debug(
+                    "Redis database key not found for %s, starting with empty database",
+                    self._client.tg_id,
+                )
+                self._writes_blocked = False
+                self._write_block_warned = False
+                return
+
+            try:
+                if isinstance(raw, (bytes, bytearray)):
+                    text = raw.decode("utf-8")
+                elif isinstance(raw, str):
+                    text = raw
+                else:
+                    raise TypeError(
+                        f"Unexpected Redis value type: {type(raw).__name__}"
+                    )
+                parsed = json.loads(text)
+            except Exception:
+                self._writes_blocked = True
+                self._write_block_warned = False
+                logger.exception(
+                    "Error decoding redis database; blocking writes to prevent data loss"
+                )
+                return
+
+            if not self._validate_db_schema(parsed):
+                self._writes_blocked = True
+                self._write_block_warned = False
+                logger.error(
+                    "Redis database schema is invalid; blocking writes to prevent data loss"
+                )
+                return
+
+            self._writes_blocked = False
+            self._write_block_warned = False
+            self._update_from_read(parsed)
             return
 
         try:
-            db = self._db_file.read_text()
+            db = self._db_file.read_text(encoding="utf-8")
             if re.search(r'"(hikka\.)(\S+\":)', db):
                 logging.warning("Converting db after update")
                 db = re.sub(r"(hikka\.)(\S+\":)", lambda m: "heroku." + m.group(2), db)
             if re.search(r'"(legacy\.)(\S+\":)', db):
                 logging.warning("Converting db after update")
                 db = re.sub(r"(legacy\.)(\S+\":)", lambda m: "heroku." + m.group(2), db)
-            self._update_from_read(json.loads(db))
-        except json.decoder.JSONDecodeError:
-            logger.warning("Database read failed! Creating new one...")
+            parsed = json.loads(db)
         except FileNotFoundError:
             logger.debug("Database file not found, creating new one...")
+            self._writes_blocked = False
+            self._write_block_warned = False
+            return
+        except (
+            json.decoder.JSONDecodeError,
+            UnicodeDecodeError,
+            OSError,
+            RecursionError,
+        ) as exc:
+            backup = None if isinstance(exc, OSError) else self._backup_corrupt_file()
+            self._writes_blocked = True
+            self._write_block_warned = False
+            if backup is not None:
+                logger.exception(
+                    "Database read failed! Saved corrupt copy to %s and blocked "
+                    "writes to prevent data loss",
+                    backup,
+                )
+            else:
+                logger.exception(
+                    "Database read failed! Blocked writes to prevent data loss"
+                )
+            return
+
+        if not self._validate_db_schema(parsed):
+            backup = self._backup_corrupt_file()
+            self._writes_blocked = True
+            self._write_block_warned = False
+            if backup is not None:
+                logger.error(
+                    "Database schema is invalid! Saved corrupt copy to %s and "
+                    "blocked writes to prevent data loss",
+                    backup,
+                )
+            else:
+                logger.error(
+                    "Database schema is invalid! Blocked writes to prevent data loss"
+                )
+            return
+
+        self._writes_blocked = False
+        self._write_block_warned = False
+        self._update_from_read(parsed)
 
     def _update_from_read(self, items: dict) -> None:
         """Update DB from persisted storage without write-protection checks."""
@@ -371,6 +664,10 @@ class Database(dict):
 
     def save(self) -> bool:
         """Save changed database content, including direct edits to nested values."""
+        if self._writes_blocked:
+            self._warn_writes_blocked()
+            return False
+
         try:
             # orjson is ~8x faster than stdlib json on large snapshots and
             # stringifies non-str keys the same way (OPT_NON_STR_KEYS).
@@ -405,8 +702,22 @@ class Database(dict):
             self._revisions.pop(0)
 
         if self._redis:
-            if not self._saving_task:
-                self._saving_task = asyncio.ensure_future(self._redis_save())
+            self._redis_dirty = True
+            self._redis_save_seq += 1
+            if not self._has_active_saving_task():
+                self._saving_task = None
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    try:
+                        payload = json.dumps(self, ensure_ascii=True)
+                        self._redis_save_sync(payload, self._redis_save_seq)
+                    except Exception:
+                        logger.exception("Database Redis save failed!")
+                        return False
+                    self._redis_dirty = False
+                else:
+                    self._saving_task = loop.create_task(self._redis_save())
             return True
 
         try:
@@ -444,6 +755,10 @@ class Database(dict):
         autosaver storm) into a single flush instead of serializing the
         whole database on every set
         """
+        if self._writes_blocked:
+            self._warn_writes_blocked()
+            return False
+
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -451,12 +766,15 @@ class Database(dict):
 
         if not self._save_scheduled:
             self._save_scheduled = True
-            loop.call_later(0.5, self._flush)
+            self._save_handle = loop.call_later(0.5, self._flush)
 
         return True
 
     def _flush(self):
         self._save_scheduled = False
+        self._cancel_save_handle()
+        if self._writes_blocked:
+            return
         try:
             self.save()
         except Exception:
@@ -464,10 +782,37 @@ class Database(dict):
 
     def _flush_pending(self) -> None:
         """Flush debounced and direct nested changes before restart or shutdown."""
-        if self._save_scheduled or (
-            not self._redis and hasattr(self, "_db_file")
-        ):
-            self._flush()
+        self._cancel_save_handle()
+
+        if self._writes_blocked:
+            self._save_scheduled = False
+            self._cancel_saving_task()
+            return
+
+        if not self._redis:
+            if self._save_scheduled or hasattr(self, "_db_file"):
+                self._flush()
+            return
+
+        if self._save_scheduled:
+            self._save_scheduled = False
+            self._redis_dirty = True
+
+        task = self._saving_task
+        has_pending_task = task is not None and not (
+            callable(getattr(task, "done", None)) and task.done()
+        )
+        if self._redis_dirty or has_pending_task:
+            self._cancel_saving_task()
+            self._redis_save_seq += 1
+            seq = self._redis_save_seq
+            try:
+                payload = json.dumps(self, ensure_ascii=True)
+                self._redis_save_sync(payload, seq)
+            except Exception:
+                logger.exception("Failed to flush database to Redis on shutdown")
+            else:
+                self._redis_dirty = False
 
     async def store_asset(self, message: Message) -> int:
         """
