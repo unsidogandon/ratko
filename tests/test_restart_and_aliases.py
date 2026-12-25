@@ -1,0 +1,782 @@
+"""Regression tests for boot restart-message ordering and alias persistence."""
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+# inline.core participates in a pre-existing import cycle that is only
+# resolved when heroku.main is imported first (as the entry point does).
+import heroku.main  # noqa: F401
+from heroku import loader as core_loader
+from heroku.modules import loader as loader_module
+from heroku.modules import settings as settings_module
+from heroku.modules import updater as updater_module
+
+
+class FakeDB:
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+        self.set_calls = []
+
+    def get(self, owner, key, default=None):
+        return self.values.get((owner, key), default)
+
+    def set(self, owner, key, value):
+        self.set_calls.append((owner, key, value))
+        self.values[(owner, key)] = value
+
+
+def make_modules_registry(db=None):
+    """Create a real Modules instance without spawning background tasks or InlineManager."""
+    allmodules = object.__new__(core_loader.Modules)
+    allmodules.commands = {}
+    allmodules._command_handlers = {}
+    allmodules.inline_handlers = {}
+    allmodules.callback_handlers = {}
+    allmodules.aliases = {}
+    allmodules.modules = []
+    allmodules.libraries = []
+    allmodules.watchers = []
+    allmodules._core_commands = []
+    allmodules._alias_index = {}
+    allmodules._tables_dirty = False
+    allmodules.allclients = []
+    allmodules.client = SimpleNamespace(
+        tg_id=1,
+        dispatcher=SimpleNamespace(raw_handlers=[]),
+        list_event_handlers=lambda: [],
+    )
+    allmodules._db = db if db is not None else FakeDB()
+    allmodules.db = allmodules._db
+    allmodules.translator = SimpleNamespace(
+        load_module_translations=AsyncMock(return_value={})
+    )
+    allmodules.secure_boot = False
+    allmodules._ready_event = None
+    allmodules.inline = SimpleNamespace(
+        _reset_reverse_lookup_cache=Mock(),
+        register_bot_update_handler=Mock(),
+        unregister_bot_update_handler=Mock(),
+    )
+    allmodules.register_inline_stuff = Mock()
+    allmodules.register_watchers = Mock()
+    allmodules.register_raw_handlers = Mock()
+    allmodules.register_bot_update_handlers = Mock()
+    allmodules.unregister_watchers = Mock()
+    allmodules.unregister_raw_handlers = Mock()
+    allmodules.unregister_bot_update_handlers = Mock()
+    allmodules.unregister_inline_stuff = Mock()
+    allmodules.unregister_event_handlers = Mock()
+    return allmodules
+
+
+class CallableStrings(dict):
+    def __call__(self, key):
+        return self[key]
+
+
+class StubModule(core_loader.Module):
+    def __init__(self, name, command_names=(), origin="<core>", ready_coro=None):
+        self.name = name
+        self.strings = CallableStrings({"name": name})
+        self.__origin__ = origin
+        self._ready_coro = ready_coro
+        self._custom_commands = {
+            cmd_name: self._stub_command for cmd_name in command_names
+        }
+        self.heroku_inline_handlers = {}
+        self.heroku_callback_handlers = {}
+        self.heroku_watchers = {}
+
+    async def _stub_command(self, message):
+        return message
+
+    @property
+    def commands(self):
+        return dict(self._custom_commands)
+
+    @property
+    def heroku_commands(self):
+        return dict(self._custom_commands)
+
+    async def client_ready(self):
+        if self._ready_coro is not None:
+            await self._ready_coro()
+
+
+def make_settings_mod(allmodules, initial_aliases=None):
+    mod = object.__new__(settings_module.CoreMod)
+    mod.allmodules = allmodules
+    mod._store = {"aliases": dict(initial_aliases or {})}
+    mod.set_calls = []
+    mod.strings = {
+        "name": "Settings",
+        "alias_args": "alias_args",
+        "no_command": "no_command:{0}",
+        "alias_exists": "alias_exists:{alias}:{command}",
+        "alias_created": "alias_created:{0}",
+        "aliases_created": "aliases_created:{count}\n{aliases}",
+        "aliases_created_line": "{aliases} -> {command}",
+        "delalias_args": "delalias_args",
+        "aliases_cleared": "aliases_cleared",
+        "alias_removed": "alias_removed:{0}",
+        "aliases_removed": "aliases_removed:{count}:{aliases}",
+        "no_alias": "no_alias:{0}",
+    }
+
+    def get_val(key, default=None):
+        return mod._store.get(key, default)
+
+    def set_val(key, value):
+        mod.set_calls.append((key, value))
+        mod._store[key] = value
+
+    mod.get = get_val
+    mod.set = set_val
+    return mod
+
+
+def make_updater_mod(
+    allmodules,
+    db,
+    *,
+    msg_ref="123:456",
+    restart_ts=1000.0,
+    modules_count=None,
+):
+    mod = object.__new__(updater_module.UpdaterMod)
+    mod._notified = None
+    mod._last_emfile_warning = 0.0
+    mod._last_git_fetch = 0.0
+    mod._git_fetch_backoff_until = 0.0
+    mod._restart_msg_lock = asyncio.Lock()
+    mod._full_restart_done = False
+    mod.poller = None
+    mod.allmodules = allmodules
+    mod.db = db
+    mod._db = db
+    mod.__origin__ = "<core>"
+    mod.config = {
+        "GIT_ORIGIN_URL": "https://github.com/unsidogandon/ratko",
+        "GIT_BRANCH": "main",
+        "disable_notifications": True,
+        "autoupdate": False,
+    }
+    mod.strings = {
+        "name": "Updater",
+        "success": "SUCCESS:{0}:{1}",
+        "full_success": "FULL_SUCCESS:{0}:{1}",
+        "full_fail": "FULL_FAIL:{0}:{1}:{2}",
+        "secure_boot_complete": "SECURE_OK:{0}:{1}",
+        "secure_boot_fail": "SECURE_FAIL:{0}:{1}:{2}",
+    }
+    mod._store = {
+        "selfupdatemsg": msg_ref,
+        "restart_ts": restart_ts,
+    }
+    if modules_count is not None:
+        db.set("Updater", "modules_count", modules_count)
+
+    mod.get = lambda key, default=None: mod._store.get(key, default)
+
+    def set_val(key, value):
+        mod._store[key] = value
+
+    mod.set = set_val
+    mod._exteragram_text = lambda text: text
+    mod._client = SimpleNamespace(
+        edit_message=AsyncMock(),
+        delete_messages=AsyncMock(),
+    )
+    mod.inline = SimpleNamespace(
+        bot=SimpleNamespace(edit_message_text=AsyncMock()),
+        sanitise_text=lambda text: text,
+    )
+    return mod
+
+
+def make_loader_mod(
+    allmodules,
+    db,
+    settings_mod,
+    updater_mod=None,
+    *,
+    auto_update=False,
+    todo=None,
+    download_side_effect=None,
+):
+    mod = object.__new__(loader_module.LoaderMod)
+    mod.fully_loaded = False
+    mod._secure_boot = False
+    mod._links_cache = {}
+    mod._storage = None
+    mod._config_autosaver = None
+    mod._db = db
+    mod.db = db
+    mod._client = allmodules.client
+    mod.allmodules = allmodules
+    mod.__origin__ = "<core>"
+    mod.strings = {"name": "Loader"}
+    mod.config = {
+        "MODULES_REPO": loader_module.DEFAULT_MODULES_REPO,
+        "auto_update_modules": auto_update,
+    }
+    mod._todo = dict(todo or {})
+    mod._download_calls = []
+    mod._update_db_calls = 0
+
+    async def fake_get_modules_to_load():
+        return dict(mod._todo)
+
+    async def fake_download_and_install(url, name=None):
+        mod._download_calls.append((url, name))
+        if download_side_effect is not None:
+            raise download_side_effect
+        return 0
+
+    def fake_update_modules_in_db():
+        mod._update_db_calls += 1
+
+    def lookup(name):
+        lowered = name.lower()
+        if lowered == "settings":
+            return settings_mod
+        if lowered == "updater" and updater_mod is not None:
+            return updater_mod
+        raise AttributeError(name)
+
+    # Plain functions (not Mock objects) so get_commands() doesn't see truthy .is_command
+    mod._get_modules_to_load = fake_get_modules_to_load
+    mod.download_and_install = fake_download_and_install
+    mod.update_modules_in_db = fake_update_modules_in_db
+    mod.lookup = lookup
+    return mod
+
+
+class RestartMessageOrderingTest(unittest.IsolatedAsyncioTestCase):
+    async def _run_boot_restart_race(self, *, msg_ref, is_inline):
+        db = FakeDB()
+        allmodules = make_modules_registry(db)
+        settings_mod = make_settings_mod(allmodules)
+        updater_mod = make_updater_mod(
+            allmodules,
+            db,
+            msg_ref=msg_ref,
+            modules_count=3,
+        )
+        loader_mod = make_loader_mod(allmodules, db, settings_mod, updater_mod)
+
+        edits = []
+        update_edit_started = asyncio.Event()
+        release_update_edit = asyncio.Event()
+        slow_mod_finished = False
+        full_restart_called_before_ready = False
+
+        async def slow_edit(*args, **kwargs):
+            text = kwargs["text"] if is_inline else args[2]
+            if text.startswith("SUCCESS:"):
+                update_edit_started.set()
+                await release_update_edit.wait()
+            elif not slow_mod_finished:
+                nonlocal full_restart_called_before_ready
+                full_restart_called_before_ready = True
+            edits.append(text.split(":", 1)[0])
+
+        if is_inline:
+            updater_mod.inline.bot.edit_message_text = AsyncMock(side_effect=slow_edit)
+        else:
+            updater_mod._client.edit_message = AsyncMock(side_effect=slow_edit)
+
+        async def slow_module_ready():
+            nonlocal slow_mod_finished
+            await update_edit_started.wait()
+            await asyncio.sleep(0.01)
+            release_update_edit.set()
+            await asyncio.sleep(0.01)
+            slow_mod_finished = True
+
+        async def updater_ready():
+            if updater_mod.get("selfupdatemsg") is not None:
+                await updater_mod.update_complete()
+
+        updater_mod.client_ready = updater_ready
+        slow_mod = StubModule(
+            "SlowMod",
+            command_names=("slow",),
+            origin="<file>",
+            ready_coro=slow_module_ready,
+        )
+        allmodules.modules = [loader_mod, updater_mod, slow_mod]
+
+        scheduled_tasks = []
+        real_ensure_future = asyncio.ensure_future
+
+        def track_future(coro):
+            task = real_ensure_future(coro)
+            scheduled_tasks.append(task)
+            return task
+
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(delay):
+            if delay >= 60:
+                return
+            await real_sleep(delay)
+
+        with (
+            patch.object(
+                loader_module,
+                "RemoteStorage",
+                lambda client: SimpleNamespace(client=client),
+            ),
+            patch.object(loader_module.asyncio, "ensure_future", side_effect=track_future),
+            patch.object(updater_module.asyncio, "sleep", side_effect=fast_sleep),
+        ):
+            await allmodules.send_ready()
+            self.assertEqual(len(scheduled_tasks), 1)
+            await asyncio.gather(*scheduled_tasks)
+
+        self.assertFalse(full_restart_called_before_ready)
+        self.assertEqual(edits, ["SUCCESS", "FULL_SUCCESS"])
+        self.assertIsNone(updater_mod.get("selfupdatemsg"))
+        self.assertIsNone(updater_mod.get("restart_ts"))
+        self.assertTrue(loader_mod.fully_loaded)
+        if not is_inline:
+            updater_mod._client.delete_messages.assert_awaited_once_with(123, 456)
+
+    async def test_send_ready_orders_regular_restart_message_edits(self):
+        await self._run_boot_restart_race(msg_ref="123:456", is_inline=False)
+
+    async def test_send_ready_orders_inline_restart_message_edits(self):
+        await self._run_boot_restart_race(msg_ref="inline_token_1", is_inline=True)
+
+    async def test_concurrent_update_complete_then_full_restart_is_serialized(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db)
+        updater_mod = make_updater_mod(allmodules, db, msg_ref="10:20", modules_count=0)
+
+        edits = []
+        entered_update = asyncio.Event()
+        release_update = asyncio.Event()
+
+        async def edit_side_effect(chat_id, msg_id, text):
+            if text.startswith("SUCCESS:"):
+                entered_update.set()
+                await release_update.wait()
+            edits.append(text.split(":", 1)[0])
+
+        updater_mod._client.edit_message = AsyncMock(side_effect=edit_side_effect)
+
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(delay):
+            if delay >= 60:
+                return
+            await real_sleep(delay)
+
+        with patch.object(updater_module.asyncio, "sleep", side_effect=fast_sleep):
+            t_update = asyncio.create_task(updater_mod.update_complete())
+            await entered_update.wait()
+            t_full = asyncio.create_task(updater_mod.full_restart_complete())
+            await real_sleep(0)
+            self.assertEqual(edits, [])
+            release_update.set()
+            await asyncio.gather(t_update, t_full)
+
+        self.assertEqual(edits, ["SUCCESS", "FULL_SUCCESS"])
+        updater_mod._client.delete_messages.assert_awaited_once_with(10, 20)
+
+    async def test_update_complete_error_releases_lock_for_full_restart_complete(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db)
+        updater_mod = make_updater_mod(allmodules, db, msg_ref="10:20", modules_count=0)
+
+        edits = []
+
+        async def edit_side_effect(chat_id, msg_id, text):
+            if text.startswith("SUCCESS:"):
+                raise RuntimeError("transient edit failure")
+            edits.append(text.split(":", 1)[0])
+
+        updater_mod._client.edit_message = AsyncMock(side_effect=edit_side_effect)
+
+        with self.assertRaises(RuntimeError):
+            await updater_mod.update_complete()
+
+        self.assertFalse(updater_mod._restart_msg_lock.locked())
+        self.assertEqual(updater_mod.get("selfupdatemsg"), "10:20")
+
+        with patch.object(updater_module.asyncio, "sleep", AsyncMock()):
+            await updater_mod.full_restart_complete()
+
+        self.assertEqual(edits, ["FULL_SUCCESS"])
+        self.assertIsNone(updater_mod.get("selfupdatemsg"))
+        self.assertIsNone(updater_mod.get("restart_ts"))
+        updater_mod._client.delete_messages.assert_awaited_once_with(10, 20)
+
+    async def test_update_complete_never_overwrites_after_full_restart_complete(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db)
+        updater_mod = make_updater_mod(allmodules, db, msg_ref="10:20", modules_count=0)
+
+        edits = []
+
+        async def edit_side_effect(chat_id, msg_id, text):
+            edits.append(text.split(":", 1)[0])
+
+        updater_mod._client.edit_message = AsyncMock(side_effect=edit_side_effect)
+
+        with patch.object(updater_module.asyncio, "sleep", AsyncMock()):
+            await updater_mod.full_restart_complete()
+            await updater_mod.update_complete()
+
+        self.assertEqual(edits, ["FULL_SUCCESS"])
+
+    async def test_full_restart_complete_does_not_hold_lock_during_delete_sleep(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db)
+        updater_mod = make_updater_mod(allmodules, db, msg_ref="10:20", modules_count=0)
+
+        in_sleep = asyncio.Event()
+        release_sleep = asyncio.Event()
+        lock_was_held_in_sleep = None
+
+        async def controlled_sleep(delay):
+            nonlocal lock_was_held_in_sleep
+            if delay == 60:
+                lock_was_held_in_sleep = updater_mod._restart_msg_lock.locked()
+                in_sleep.set()
+                await release_sleep.wait()
+
+        with patch.object(updater_module.asyncio, "sleep", side_effect=controlled_sleep):
+            task = asyncio.create_task(updater_mod.full_restart_complete())
+            await in_sleep.wait()
+            self.assertFalse(lock_was_held_in_sleep)
+            # Concurrent update_complete must acquire the lock immediately and exit cleanly.
+            await asyncio.wait_for(updater_mod.update_complete(), timeout=0.5)
+            release_sleep.set()
+            await task
+
+        updater_mod._client.edit_message.assert_awaited_once()
+        updater_mod._client.delete_messages.assert_awaited_once_with(10, 20)
+
+    async def test_update_modules_still_finalizes_restart_on_download_error(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db)
+        settings_mod = make_settings_mod(allmodules)
+        updater_mod = make_updater_mod(allmodules, db, msg_ref="10:20", modules_count=0)
+        loader_mod = make_loader_mod(
+            allmodules,
+            db,
+            settings_mod,
+            updater_mod,
+            auto_update=True,
+            todo={"BrokenMod": "https://example.com/broken.py"},
+            download_side_effect=RuntimeError("boom"),
+        )
+
+        with (
+            patch.object(updater_module.asyncio, "sleep", AsyncMock()),
+            patch.object(loader_module.logger, "exception") as log_exc,
+        ):
+            await loader_mod._update_modules()
+
+        log_exc.assert_called_once()
+        self.assertTrue(loader_mod.fully_loaded)
+        self.assertTrue(updater_mod._full_restart_done)
+        updater_mod._client.edit_message.assert_awaited_once()
+
+    def test_langpacks_close_bold_tag_in_full_fail(self):
+        langpacks_dir = Path(core_loader.__file__).resolve().parent / "langpacks"
+        checked = 0
+        for path in sorted(langpacks_dir.glob("*.yml")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip().startswith("full_fail:") and "<b>" in line:
+                    checked += 1
+                    self.assertIn(
+                        "</b>\\n<i>",
+                        line,
+                        f"Unclosed <b> tag in {path.name}: {line}",
+                    )
+        self.assertGreaterEqual(checked, 10)
+
+
+class AliasPersistenceAndSafetyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_module_aliases_survive_boot_and_db_is_not_wiped(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db)
+        initial_aliases = {
+            "sl": "SlowCmd arg1",
+            "missing": "MissingModCmd -x",
+            "empty": "   ",
+        }
+        settings_mod = make_settings_mod(allmodules, initial_aliases=initial_aliases)
+        loader_mod = make_loader_mod(allmodules, db, settings_mod)
+
+        loader_done = asyncio.Event()
+        release_slow = asyncio.Event()
+
+        async def slow_ready():
+            await release_slow.wait()
+
+        slow_mod = StubModule(
+            "SlowMod",
+            command_names=("slowcmd",),
+            origin="<file>",
+            ready_coro=slow_ready,
+        )
+        allmodules.modules = [loader_mod, slow_mod]
+
+        scheduled_tasks = []
+        real_ensure_future = asyncio.ensure_future
+
+        def track_future(coro):
+            task = real_ensure_future(coro)
+            scheduled_tasks.append(task)
+            loader_done.set()
+            return task
+
+        with (
+            patch.object(
+                loader_module,
+                "RemoteStorage",
+                lambda client: SimpleNamespace(client=client),
+            ),
+            patch.object(loader_module.asyncio, "ensure_future", side_effect=track_future),
+        ):
+            send_ready_task = asyncio.create_task(allmodules.send_ready())
+            await asyncio.wait_for(loader_done.wait(), timeout=2.0)
+            # Yield to let _update_modules() start and block on _ready_event.
+            await asyncio.sleep(0.01)
+            self.assertFalse(loader_mod.fully_loaded)
+            release_slow.set()
+            await send_ready_task
+            await asyncio.gather(*scheduled_tasks)
+
+        self.assertTrue(loader_mod.fully_loaded)
+        # Slow module's alias is active in memory; unloaded module's alias is not active.
+        self.assertEqual(allmodules.aliases, {"sl": "slowcmd arg1"})
+        # DB aliases were never overwritten/wiped!
+        self.assertEqual(settings_mod.set_calls, [])
+        self.assertEqual(settings_mod.get("aliases"), initial_aliases)
+
+        # Loading the previously missing module later via load_module restores its alias cleanly
+        # (and safely skips empty/blank DB alias entries).
+        missing_mod = StubModule(
+            "MissingMod",
+            command_names=("missingmodcmd",),
+            origin="<file>",
+        )
+        allmodules.register_module = AsyncMock(return_value=missing_mod)
+        allmodules.send_config_one = Mock()
+        loaded_ok = await loader_mod.load_module(
+            "class MissingMod: pass\n",
+            message=None,
+            origin="<string>",
+            save_fs=False,
+        )
+        self.assertTrue(loaded_ok)
+        self.assertEqual(allmodules.aliases["missing"], "missingmodcmd -x")
+
+    async def test_secure_boot_keeps_only_active_aliases_in_memory_and_preserves_db(self):
+        db = FakeDB({("heroku.loader", "secure_boot"): True})
+        allmodules = make_modules_registry(db)
+        core_mod = StubModule("CoreStub", command_names=("ping",), origin="<core>")
+        allmodules.register_commands(core_mod)
+
+        initial_aliases = {
+            "p": "Ping",
+            "ext": "ExternalCmd arg",
+        }
+        settings_mod = make_settings_mod(allmodules, initial_aliases=initial_aliases)
+        loader_mod = make_loader_mod(allmodules, db, settings_mod, auto_update=True)
+
+        # Simulate LoaderMod.client_ready() pre-populating all stored aliases before _update_modules()
+        allmodules.add_aliases(initial_aliases)
+        self.assertIn("ext", allmodules.aliases)
+
+        await loader_mod._update_modules()
+
+        self.assertTrue(loader_mod._secure_boot)
+        self.assertTrue(loader_mod.fully_loaded)
+        self.assertEqual(allmodules.aliases, {"p": "ping"})
+        self.assertEqual(settings_mod.set_calls, [])
+        self.assertEqual(settings_mod.get("aliases"), initial_aliases)
+
+    async def test_reload_core_waits_for_all_core_modules_before_update_modules(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db)
+        settings_mod = make_settings_mod(allmodules, initial_aliases={"p": "ping"})
+        old_loader = make_loader_mod(allmodules, db, settings_mod)
+        new_loader = make_loader_mod(allmodules, db, settings_mod)
+
+        late_ready_started = asyncio.Event()
+        release_late = asyncio.Event()
+        late_core_mod = StubModule(
+            "LateCoreMod",
+            command_names=("ping",),
+            origin="<core>",
+            ready_coro=lambda: self._wait_and_signal(late_ready_started, release_late),
+        )
+
+        allmodules.register_all = AsyncMock(return_value=[new_loader, late_core_mod])
+        allmodules.send_config_one = Mock()
+
+        scheduled_tasks = []
+        real_ensure_future = asyncio.ensure_future
+
+        def track_future(coro):
+            task = real_ensure_future(coro)
+            scheduled_tasks.append(task)
+            return task
+
+        with (
+            patch.object(
+                loader_module,
+                "RemoteStorage",
+                lambda client: SimpleNamespace(client=client),
+            ),
+            patch.object(loader_module.asyncio, "ensure_future", side_effect=track_future),
+        ):
+            reload_task = asyncio.create_task(old_loader.reload_core())
+            await asyncio.wait_for(late_ready_started.wait(), timeout=2.0)
+            await asyncio.sleep(0.01)
+            # new_loader's _update_modules() must still be waiting for late_core_mod.
+            self.assertFalse(new_loader.fully_loaded)
+            release_late.set()
+            count = await reload_task
+            await asyncio.gather(*scheduled_tasks)
+
+        self.assertEqual(count, 2)
+        self.assertTrue(new_loader.fully_loaded)
+        self.assertEqual(allmodules.aliases, {"p": "ping"})
+        self.assertEqual(settings_mod.get("aliases"), {"p": "ping"})
+
+    @staticmethod
+    async def _wait_and_signal(started: asyncio.Event, release: asyncio.Event):
+        started.set()
+        await release.wait()
+
+    def test_alias_helpers_normalization_and_empty_command_safety(self):
+        allmodules = make_modules_registry()
+        mod = StubModule("Dummy", command_names=("ping",), origin="<file>")
+        allmodules.register_commands(mod)
+
+        # Case-insensitive add_alias and empty input rejection
+        self.assertTrue(allmodules.add_alias("  MyPing ", "Ping", "--fast"))
+        self.assertEqual(allmodules.aliases["myping"], "ping --fast")
+        self.assertFalse(allmodules.add_alias("   ", "ping"))
+        self.assertFalse(allmodules.add_alias("emptycmd", "   "))
+        self.assertFalse(allmodules.add_alias("unknown", "nope"))
+
+        # Case-insensitive find_alias with include_legacy=True
+        self.assertEqual(
+            allmodules.find_alias("MYPING", include_legacy=True),
+            "ping --fast",
+        )
+
+        # add_aliases ignores empty/non-string entries and normalizes valid ones
+        allmodules.add_aliases(
+            {
+                "Empty": "",
+                "Spaces": "   ",
+                "": "ping",
+                "BadType": None,
+                "Upper": "Ping 123",
+            }
+        )
+        self.assertNotIn("empty", allmodules.aliases)
+        self.assertNotIn("spaces", allmodules.aliases)
+        self.assertNotIn("", allmodules.aliases)
+        self.assertEqual(allmodules.aliases["upper"], "ping 123")
+
+        # Corrupted empty strings in self.aliases do not crash register/unregister/dispatch
+        allmodules.aliases["corrupt"] = "   "
+        allmodules.register_commands(mod)
+        self.assertEqual(allmodules.dispatch_candidates("corrupt")[1], [])
+        allmodules.unregister_commands(mod, purpose="unload")
+        self.assertNotIn("myping", allmodules.aliases)
+        self.assertNotIn("upper", allmodules.aliases)
+
+    async def test_addalias_multiline_atomicity_and_case_normalization(self):
+        allmodules = make_modules_registry()
+        allmodules.commands = {"ping": Mock(), "help": Mock()}
+        settings_mod = make_settings_mod(allmodules)
+        answers = []
+
+        async def fake_answer(message, text):
+            answers.append(text)
+
+        # Line 2 has unknown command -> line 1 must NOT leak into memory or DB
+        msg_bad = ".addalias a1 Ping\na2 unknowncmd"
+        with patch.object(settings_module.utils, "answer", side_effect=fake_answer):
+            await settings_mod.addalias(msg_bad)
+
+        self.assertEqual(allmodules.aliases, {})
+        self.assertEqual(settings_mod.get("aliases"), {})
+        self.assertEqual(settings_mod.set_calls, [])
+        self.assertEqual(answers[-1], "no_command:unknowncmd")
+
+        # Simulated add_alias failure on item 2 -> item 1 rolled back from memory and DB untouched
+        real_add_alias = allmodules.add_alias
+        call_count = 0
+
+        def fail_second(alias, cmd, rest=None):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                return False
+            return real_add_alias(alias, cmd, rest)
+
+        allmodules.add_alias = fail_second
+        msg_partial = ".addalias a1 Ping\na2 Help"
+        with patch.object(settings_module.utils, "answer", side_effect=fake_answer):
+            await settings_mod.addalias(msg_partial)
+
+        self.assertEqual(allmodules.aliases, {})
+        self.assertEqual(settings_mod.get("aliases"), {})
+        self.assertEqual(settings_mod.set_calls, [])
+
+        # Valid multi-line batch (with mixed-case command and duplicate alias) persists cleanly
+        allmodules.add_alias = real_add_alias
+        msg_ok = ".addalias A1 Ping -v\na2, A1 Help"
+        with patch.object(settings_module.utils, "answer", side_effect=fake_answer):
+            await settings_mod.addalias(msg_ok)
+
+        self.assertEqual(allmodules.aliases, {"a1": "ping -v", "a2": "help"})
+        self.assertEqual(
+            settings_mod.get("aliases"),
+            {"a1": "ping -v", "a2": "help"},
+        )
+        self.assertEqual(len(settings_mod.set_calls), 1)
+
+    async def test_delalias_removes_legacy_case_and_unloaded_db_keys(self):
+        allmodules = make_modules_registry()
+        allmodules.commands = {"ping": Mock()}
+        allmodules.add_alias("legacy", "ping")
+        settings_mod = make_settings_mod(
+            allmodules,
+            initial_aliases={
+                "Legacy": "Ping",
+                "OfflineAlias": "offlinecmd",
+                "keep": "ping",
+            },
+        )
+        answers = []
+
+        async def fake_answer(message, text):
+            answers.append(text)
+
+        msg = ".delalias LEGACY, offlinealias"
+        with patch.object(settings_module.utils, "answer", side_effect=fake_answer):
+            await settings_mod.delalias(msg)
+
+        self.assertNotIn("legacy", allmodules.aliases)
+        self.assertEqual(settings_mod.get("aliases"), {"keep": "ping"})
+        self.assertIn("aliases_removed:2:legacy, offlinealias", answers[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

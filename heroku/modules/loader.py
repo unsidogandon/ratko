@@ -78,6 +78,7 @@ class LoaderMod(loader.Module):
 
     def __init__(self):
         self.fully_loaded = False
+        self._secure_boot = False
         self._links_cache = {}
         self._storage: RemoteStorage = None
 
@@ -1230,10 +1231,18 @@ class LoaderMod(loader.Module):
             None,
         )
 
-        for alias, cmd in self.lookup("settings").get("aliases", {}).items():
-            _cmd = cmd.split(maxsplit=1)
-            if _cmd[0] in instance.commands:
-                self.allmodules.add_alias(alias, *_cmd)
+        settings = self.lookup("settings")
+        stored_aliases = settings.get("aliases", {}) if settings else {}
+        if isinstance(stored_aliases, dict) and stored_aliases:
+            module_commands = {
+                name.lower() for name in getattr(instance, "commands", {})
+            }
+            for alias, cmd in stored_aliases.items():
+                if not isinstance(cmd, str):
+                    continue
+                _cmd = cmd.split(maxsplit=1)
+                if _cmd and _cmd[0].lower() in module_commands:
+                    self.allmodules.add_alias(alias, *_cmd)
 
         try:
             modname = instance.strings("name")
@@ -1736,15 +1745,19 @@ class LoaderMod(loader.Module):
         await self.lookup("Updater").restart_common(call)
 
     async def _update_modules(self):
-        todo = await self._get_modules_to_load()
+        ready_event = getattr(self.allmodules, "_ready_event", None)
+        if isinstance(ready_event, asyncio.Event):
+            await ready_event.wait()
 
         self._secure_boot = False
 
-        if self._db.get(loader.__name__, "secure_boot", False):
-            self._db.set(loader.__name__, "secure_boot", False)
-            self._secure_boot = True
-        else:
-            if self.config["auto_update_modules"]:
+        try:
+            todo = await self._get_modules_to_load()
+
+            if self._db.get(loader.__name__, "secure_boot", False):
+                self._db.set(loader.__name__, "secure_boot", False)
+                self._secure_boot = True
+            elif self.config["auto_update_modules"]:
                 # Re-installing modules from their source links on every
                 # boot silently executes remote code without any owner
                 # action: a compromised module repo would mean RCE on
@@ -1756,18 +1769,24 @@ class LoaderMod(loader.Module):
 
                 self.update_modules_in_db()
 
-            aliases = {
-                alias: cmd
-                for alias, cmd in self.lookup("settings").get("aliases", {}).items()
-                if self.allmodules.add_alias(alias, *cmd.split(maxsplit=1))
-            }
+            settings = self.lookup("settings")
+            stored_aliases = settings.get("aliases", {}) if settings else None
+            if isinstance(stored_aliases, dict):
+                if isinstance(getattr(self.allmodules, "aliases", None), dict):
+                    self.allmodules.aliases.clear()
+                for alias, cmd in stored_aliases.items():
+                    if not isinstance(alias, str) or not isinstance(cmd, str):
+                        continue
+                    parts = cmd.split(maxsplit=1)
+                    if parts:
+                        self.allmodules.add_alias(alias, *parts)
+        except Exception:
+            logger.exception("Failed to finish boot module update")
+        finally:
+            self.fully_loaded = True
 
-            self.lookup("settings").set("aliases", aliases)
-
-        self.fully_loaded = True
-
-        with contextlib.suppress(AttributeError):
-            await self.lookup("Updater").full_restart_complete(self._secure_boot)
+            with contextlib.suppress(AttributeError):
+                await self.lookup("Updater").full_restart_complete(self._secure_boot)
 
     def flush_cache(self) -> int:
         """Flush the cache of links to modules"""
@@ -1783,7 +1802,7 @@ class LoaderMod(loader.Module):
         """Forcefully reload all core modules"""
         self.fully_loaded = False
 
-        if self._secure_boot:
+        if getattr(self, "_secure_boot", False):
             self._db.set(loader.__name__, "secure_boot", True)
 
         if not self._db.get(main.__name__, "remove_core_protection", False):
@@ -1791,14 +1810,19 @@ class LoaderMod(loader.Module):
                 if module.__origin__.startswith("<core"):
                     module.__origin__ = "<reload-core>"
 
-        loaded = await self.allmodules.register_all(no_external=True)
-        for instance in loaded:
-            self.allmodules.send_config_one(instance)
-            await self.allmodules.send_ready_one(
-                instance,
-                no_self_unload=False,
-                from_dlmod=False,
-            )
+        ready_event = asyncio.Event()
+        self.allmodules._ready_event = ready_event
+        try:
+            loaded = await self.allmodules.register_all(no_external=True)
+            for instance in loaded:
+                self.allmodules.send_config_one(instance)
+                await self.allmodules.send_ready_one(
+                    instance,
+                    no_self_unload=False,
+                    from_dlmod=False,
+                )
+        finally:
+            ready_event.set()
 
         self.fully_loaded = True
         return len(loaded)

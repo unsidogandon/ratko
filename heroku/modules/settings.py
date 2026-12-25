@@ -374,7 +374,10 @@ class CoreMod(loader.Module):
                 command = args[1]
 
             command_parts = command.split(maxsplit=1)
-            cmd = command_parts[0]
+            if not command_parts:
+                await utils.answer(message, self.strings["alias_args"])
+                return
+            cmd = command_parts[0].lower()
             rest = command_parts[1] if len(command_parts) > 1 else None
 
             if cmd not in self.allmodules.commands:
@@ -393,13 +396,18 @@ class CoreMod(loader.Module):
         added_lines = []
         skipped_lines = []
         planned_aliases = {}
-        stored_aliases = {**self.get("aliases", {})}
+        planned_ops = []
 
         for aliases, cmd, rest in alias_lines:
             target = f"{cmd} {rest}" if rest else cmd
             added_aliases = []
 
             for alias in aliases:
+                alias = alias.lower().strip()
+                if not alias:
+                    await utils.answer(message, self.strings["alias_args"])
+                    return
+
                 if alias in self.allmodules.aliases:
                     skipped_lines.append(
                         self.strings["alias_exists"].format(
@@ -418,19 +426,33 @@ class CoreMod(loader.Module):
                     )
                     continue
 
-                if not self.allmodules.add_alias(alias, cmd, rest):
-                    await utils.answer(
-                        message,
-                        self.strings["no_command"].format(utils.escape_html(cmd)),
-                    )
-                    return
-
-                stored_aliases[alias] = target
                 planned_aliases[alias] = target
+                planned_ops.append((alias, cmd, rest, target))
                 added_aliases.append(alias)
 
             if added_aliases:
                 added_lines.append((added_aliases, target))
+
+        stored_aliases = {**self.get("aliases", {})}
+        applied_aliases = []
+        for alias, cmd, rest, target in planned_ops:
+            if not self.allmodules.add_alias(alias, cmd, rest):
+                for rollback_alias in applied_aliases:
+                    self.allmodules.remove_alias(rollback_alias)
+                await utils.answer(
+                    message,
+                    self.strings["no_command"].format(utils.escape_html(cmd)),
+                )
+                return
+
+            applied_aliases.append(alias)
+            for existing_key in [
+                key
+                for key in stored_aliases
+                if isinstance(key, str) and key.lower().strip() == alias and key != alias
+            ]:
+                stored_aliases.pop(existing_key, None)
+            stored_aliases[alias] = target
 
         if added_lines:
             self.set("aliases", stored_aliases)
@@ -492,16 +514,24 @@ class CoreMod(loader.Module):
             await utils.answer(message, self.strings["delalias_args"])
             return
 
-        current = self.get("aliases", {})
+        current = dict(self.get("aliases", {}))
         removed_aliases = []
         missed_aliases = []
 
         for alias in aliases:
-            if not self.allmodules.remove_alias(alias):
+            removed_from_mem = self.allmodules.remove_alias(alias)
+            matching_keys = [
+                key
+                for key in current
+                if isinstance(key, str) and key.lower().strip() == alias
+            ]
+            for key in matching_keys:
+                current.pop(key, None)
+
+            if not removed_from_mem and not matching_keys:
                 missed_aliases.append(alias)
                 continue
 
-            current.pop(alias, None)
             removed_aliases.append(alias)
 
         if removed_aliases:

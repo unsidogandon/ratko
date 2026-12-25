@@ -29,6 +29,7 @@ from pathlib import Path
 import aiohttp
 import git
 from git import GitCommandError, Repo
+from herokutl.errors.rpcerrorlist import MessageNotModifiedError
 from herokutl.tl.functions.messages import (
     GetDialogFiltersRequest,
     UpdateDialogFilterRequest,
@@ -65,6 +66,8 @@ class UpdaterMod(loader.Module):
         self._last_emfile_warning = 0.0
         self._last_git_fetch = 0.0
         self._git_fetch_backoff_until = 0.0
+        self._restart_msg_lock = asyncio.Lock()
+        self._full_restart_done = False
         self.config = loader.ModuleConfig(
             loader.ConfigValue(
                 "GIT_ORIGIN_URL",
@@ -902,78 +905,103 @@ class UpdaterMod(loader.Module):
                 )
 
     async def update_complete(self):
-        logger.debug("Self update successful! Edit message")
-        start = self.get("restart_ts")
-        try:
-            took = round(time.time() - start)
-        except Exception:
-            took = "n/a"
+        async with self._restart_msg_lock:
+            if self._full_restart_done:
+                return
 
-        msg = self.strings["success"].format(utils.ascii_face(), took)
-        msg = self._exteragram_text(msg)
-        ms = self.get("selfupdatemsg")
+            ms = self.get("selfupdatemsg")
+            if ms is None:
+                return
 
-        if legacy_message_ref := self._parse_legacy_update_message_ref(ms):
-            chat_id, message_id = legacy_message_ref
-            await self._client.edit_message(chat_id, message_id, msg)
-            return
+            logger.debug("Self update successful! Edit message")
+            start = self.get("restart_ts")
+            try:
+                took = round(time.time() - start)
+            except Exception:
+                took = "n/a"
 
-        await self.inline.bot.edit_message_text(
-            inline_message_id=self._deserialize_inline_message_id(str(ms)),
-            text=self.inline.sanitise_text(msg),
-        )
+            msg = self.strings["success"].format(utils.ascii_face(), took)
+            msg = self._exteragram_text(msg)
+
+            if legacy_message_ref := self._parse_legacy_update_message_ref(ms):
+                chat_id, message_id = legacy_message_ref
+                with contextlib.suppress(MessageNotModifiedError):
+                    await self._client.edit_message(chat_id, message_id, msg)
+                return
+
+            with contextlib.suppress(MessageNotModifiedError):
+                await self.inline.bot.edit_message_text(
+                    inline_message_id=self._deserialize_inline_message_id(str(ms)),
+                    text=self.inline.sanitise_text(msg),
+                )
 
     async def full_restart_complete(self, secure_boot: bool = False):
-        start = self.get("restart_ts")
+        delete_target = None
 
-        try:
-            took = round(time.time() - start)
-        except Exception:
-            took = "n/a"
+        async with self._restart_msg_lock:
+            self._full_restart_done = True
+            start = self.get("restart_ts")
+            ms = self.get("selfupdatemsg")
 
-        self.set("restart_ts", None)
-        ms = self.get("selfupdatemsg")
+            if ms is None:
+                self.set("restart_ts", None)
+                return
 
-        modules_count = self.db.get("Updater", "modules_count")
-        try:
-            modules_count = int(modules_count)
-        except Exception:
-            modules_count = len(self.allmodules.modules)
-
-        if modules_count <= len(self.allmodules.modules):
-            msg = self.strings[
-                "secure_boot_complete" if secure_boot else "full_success"
-            ].format(utils.ascii_face(), took)
-        else:
-            fails = modules_count - len(self.allmodules.modules)
-            msg = self.strings[
-                "secure_boot_fail" if secure_boot else "full_fail"
-            ].format(utils.ascii_face(), took, fails)
-
-        msg = self._exteragram_text(msg)
-
-        if ms is None:
-            return
-
-        self.set("selfupdatemsg", None)
-
-        if legacy_message_ref := self._parse_legacy_update_message_ref(ms):
-            chat_id, message_id = legacy_message_ref
             try:
-                await self._client.edit_message(chat_id, message_id, msg)
+                took = round(time.time() - start)
+            except Exception:
+                took = "n/a"
+
+            self.set("restart_ts", None)
+            self.set("selfupdatemsg", None)
+
+            modules_count = self.db.get("Updater", "modules_count")
+            try:
+                modules_count = int(modules_count)
+            except Exception:
+                modules_count = len(self.allmodules.modules)
+
+            if modules_count <= len(self.allmodules.modules):
+                msg = self.strings[
+                    "secure_boot_complete" if secure_boot else "full_success"
+                ].format(utils.ascii_face(), took)
+            else:
+                fails = modules_count - len(self.allmodules.modules)
+                msg = self.strings[
+                    "secure_boot_fail" if secure_boot else "full_fail"
+                ].format(utils.ascii_face(), took, fails)
+
+            msg = self._exteragram_text(msg)
+
+            if legacy_message_ref := self._parse_legacy_update_message_ref(ms):
+                chat_id, message_id = legacy_message_ref
+                try:
+                    with contextlib.suppress(MessageNotModifiedError):
+                        await self._client.edit_message(chat_id, message_id, msg)
+                    delete_target = (chat_id, message_id)
+                except Exception:
+                    logger.warning("Failed to finalize restart message", exc_info=True)
+            else:
+                try:
+                    with contextlib.suppress(MessageNotModifiedError):
+                        await self.inline.bot.edit_message_text(
+                            inline_message_id=self._deserialize_inline_message_id(
+                                str(ms)
+                            ),
+                            text=self.inline.sanitise_text(msg),
+                        )
+                except Exception:
+                    logger.warning(
+                        "Failed to finalize inline restart message", exc_info=True
+                    )
+
+        if delete_target is not None:
+            chat_id, message_id = delete_target
+            try:
                 await asyncio.sleep(60)
                 await self._client.delete_messages(chat_id, message_id)
             except Exception:
-                logger.warning("Failed to finalize restart message", exc_info=True)
-            return
-
-        try:
-            await self.inline.bot.edit_message_text(
-                inline_message_id=self._deserialize_inline_message_id(str(ms)),
-                text=self.inline.sanitise_text(msg),
-            )
-        except Exception:
-            logger.warning("Failed to finalize inline restart message", exc_info=True)
+                logger.warning("Failed to delete restart message", exc_info=True)
 
     @loader.command()
     async def rollback(self, message: Message):

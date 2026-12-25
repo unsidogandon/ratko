@@ -634,6 +634,7 @@ class Modules:
         self.db = db
         self.translator = translator
         self.secure_boot = False
+        self._ready_event: asyncio.Event | None = None
         asyncio.ensure_future(self._junk_collector())
         self.inline = InlineManager(self.client, self._db, self)
         self.client.heroku_inline = self.inline
@@ -922,9 +923,20 @@ class Modules:
 
     def add_aliases(self, aliases: dict):
         """Saves aliases and applies them to <core>/<file> modules"""
-        self.aliases.update(aliases)
+        if not isinstance(aliases, dict):
+            return
         for alias, cmd in aliases.items():
-            self.add_alias(alias, *cmd.split(maxsplit=1))
+            if not isinstance(alias, str) or not isinstance(cmd, str):
+                continue
+            normalized_alias = alias.lower().strip()
+            parts = cmd.split(maxsplit=1)
+            if not normalized_alias or not parts:
+                continue
+            normalized_cmd = parts[0].lower()
+            rest = parts[1] if len(parts) > 1 else None
+            self.aliases[normalized_alias] = (
+                f"{normalized_cmd} {rest}" if rest else normalized_cmd
+            )
 
     def _is_module_disabled(self, instance: Module) -> bool:
         """Check whether the module instance should not be registered"""
@@ -1000,6 +1012,7 @@ class Modules:
         if self._is_module_disabled(instance):
             return
 
+        registered_commands = set()
         for _command, cmd in instance.heroku_commands.items():
             # Restrict overwriting core modules' commands
             if (
@@ -1017,13 +1030,16 @@ class Modules:
             if cmd not in handlers:
                 handlers.append(cmd)
             self.commands[name] = cmd
+            registered_commands.add(name)
 
         self._rebuild_alias_index()
         self._tables_dirty = True
 
         for alias, cmd in self.aliases.copy().items():
+            if not isinstance(cmd, str):
+                continue
             _cmd = cmd.split(maxsplit=1)
-            if _cmd[0] in instance.heroku_commands:
+            if _cmd and _cmd[0].lower() in registered_commands:
                 self.add_alias(alias, *_cmd)
 
         self.register_inline_stuff(instance)
@@ -1301,8 +1317,8 @@ class Modules:
         if lowered not in self._core_commands and lowered in self._alias_index:
             return self._alias_index[lowered]
 
-        if alias in self.aliases and include_legacy:
-            return self.aliases[alias]
+        if include_legacy and lowered in self.aliases:
+            return self.aliases[lowered]
 
         return None
 
@@ -1318,9 +1334,12 @@ class Modules:
             self.aliases.get(_command.lower()),
             self.find_alias(_command),
         ):
-            if not text:
+            if not isinstance(text, str) or not text:
                 continue
-            name = text.split()[0].lower()
+            parts = text.split()
+            if not parts:
+                continue
+            name = parts[0].lower()
             if name not in self.commands:
                 continue
             handlers = self._command_handlers.get(name, [self.commands[name]])
@@ -1392,9 +1411,14 @@ class Modules:
 
     async def send_ready(self):
         """Send all data to all modules"""
-        await asyncio.gather(
-            *[self.send_ready_one_wrapper(mod) for mod in self.modules]
-        )
+        ready_event = asyncio.Event()
+        self._ready_event = ready_event
+        try:
+            await asyncio.gather(
+                *[self.send_ready_one_wrapper(mod) for mod in self.modules]
+            )
+        finally:
+            ready_event.set()
 
     async def send_ready_one(
         self,
@@ -1713,7 +1737,10 @@ class Modules:
                 self.commands.pop(name, None)
                 if purpose != "update":
                     for alias, command in list(self.aliases.items()):
-                        if command.split()[0].lower() == name:
+                        if not isinstance(command, str):
+                            continue
+                        parts = command.split()
+                        if parts and parts[0].lower() == name:
                             del self.aliases[alias]
 
         self._rebuild_alias_index()
@@ -1744,10 +1771,15 @@ class Modules:
 
     def add_alias(self, alias: str, cmd: str, args: str = None) -> bool:
         """Make an alias"""
-        if cmd not in self.commands:
+        if not isinstance(alias, str) or not isinstance(cmd, str):
             return False
 
-        self.aliases[alias.lower().strip()] = f"{cmd} {args}" if args else cmd
+        alias = alias.lower().strip()
+        cmd = cmd.lower().strip()
+        if not alias or not cmd or cmd not in self.commands:
+            return False
+
+        self.aliases[alias] = f"{cmd} {args}" if args else cmd
         return True
 
     def remove_alias(self, alias: str) -> bool:
