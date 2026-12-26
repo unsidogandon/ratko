@@ -15,7 +15,7 @@
 ## Environment & Verification Commands
 
 - Use `.venv/bin/python`. `pytest`, `flake8`, and `ruff` are not installed in `.venv`; the test suite uses stdlib `unittest`.
-- **Do not run `python -m heroku` in this workspace** unless explicitly asked — live `sessions/`, `config-*.json`, and `loaded_modules/` may exist in the repo root.
+- **Do not run `python -m heroku` in this workspace** unless explicitly asked — live `sessions/`, `config-*.db` / `config-*.json`, and `loaded_modules/` may exist in the repo root.
 - **Critical `unittest` quirks**:
   - `heroku/main.py` instantiates `ratko = Heroku()` and calls `argparse.ArgumentParser.parse_args()` at import time. Passing flags like `discover -s tests` or `-v` causes `SystemExit: 2` on tests that import `heroku.main`.
   - `tests/` has no `__init__.py`, so `python -m unittest tests/test_*.py` fails with `ModuleNotFoundError`.
@@ -41,7 +41,7 @@
 ## Architecture & Invariants
 
 - **Entrypoint & `DATA_ROOT`**: `heroku/__main__.py` resolves `DATA_ROOT` in order `--data-root` → `RATKO_DATA_ROOT` / `HEROKU_DATA_ROOT` → `/data` (if `DOCKER` env is set) → repo root, checks `.requirements_hash`, then starts `heroku.main`.
-- **Runtime files under `DATA_ROOT`**: `sessions/` (`ratko-<id>.session`, `heroku-<id>-bot-<bot_id>.session`), `config.json`, `config-<id>.json` (`orjson`-serialized DB written atomically via `main._atomic_write_text`), `loaded_modules/` (third-party `.py`, `bytecode-cache/`, `core-langpacks/`), `ratko.log`.
+- **Runtime files under `DATA_ROOT`**: `sessions/` (`ratko-<id>.session`, `heroku-<id>-bot-<bot_id>.session`), `config.json` (API credentials), `config-<id>.db` (SQLite WAL with `owners` + `kv` tables storing `orjson`-serialized cells; auto-migrated from legacy `config-<id>.json` → `config-<id>.json.migrated`), `loaded_modules/` (third-party `.py`, `bytecode-cache/`, `core-langpacks/`), `ratko.log`.
 - **Core modules (`heroku/modules/`)**: dynamically loaded, so do not rely on `Path(__file__)` to locate the repo root — use `Path(version.__file__).resolve().parent.parent` (see `heroku/modules/updater.py` and `tests/test_branding.py`).
 - **Circular import**: `heroku.inline.core` participates in an import cycle that requires `heroku.main` to be imported first.
 - **Inline bot & button index**:
@@ -49,7 +49,7 @@
   - `InlineManager.prewarm_bot_client()` starts the bot MTProto handshake before module loading and is adopted in `register_manager()`.
   - `Events._iter_callback_buttons` (`heroku/inline/events.py`) caches a callback-data index over `_units`; mutations in `form.py`, `gallery.py`, `list.py`, etc. must invalidate `_callback_index`.
 - **Startup & hot-path caches**:
-  - `Database.get_nocopy()` is used on read-only hot paths; persistent writes use `orjson` and atomic temp-file replacement.
+  - `Database.get_nocopy()` is used on read-only hot paths; local persistence uses SQLite WAL with incremental `_dirty_keys` writes on debounced `_flush()` (`save(_incremental=True)`), full diff sync on explicit `save()`, atomic temp-file replacement for migration/recovery, and fail-closed `_writes_blocked` on corrupt DB/Redis (lifted explicitly via `unblock_writes()` on validated restores). Backups remain JSON.
   - Language packs (`heroku/langpacks/*.yml`) are loaded lazily and cached as parsed JSON in `loaded_modules/core-langpacks/` so `ruamel.yaml` is not imported on warm start.
   - External modules are compiled through a SHA-256 marshal cache in `loaded_modules/bytecode-cache/`; module unload/reload must call `unregister_event_handlers` so Telethon handlers do not leak across reloads.
   - Reaction-only edits are filtered via `CommandDispatcher._message_states` (`keep_message_state`, enabled by default) so reactions do not re-execute commands.
