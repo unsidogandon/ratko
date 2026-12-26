@@ -71,7 +71,9 @@ class HerokuBackupMod(loader.Module):
     def _build_mods_zip(self) -> tuple[bytes, int]:
         loaded_modules = self._get_loaded_modules_map()
         suffix = f"_{self.tg_id}.py"
-        file_count = 0
+        module_names = (
+            set(loaded_modules.keys()) if isinstance(loaded_modules, dict) else set()
+        )
 
         mods = io.BytesIO()
         with zipfile.ZipFile(mods, "w", zipfile.ZIP_DEFLATED) as zipf:
@@ -85,7 +87,7 @@ class HerokuBackupMod(loader.Module):
                         ):
                             with open(entry.path, "rb") as f:
                                 zipf.writestr(entry.name, f.read())
-                            file_count += 1
+                            module_names.add(entry.name[: -len(suffix)])
 
             zipf.writestr(
                 "db_mods.json",
@@ -95,7 +97,7 @@ class HerokuBackupMod(loader.Module):
                 ),
             )
 
-        return mods.getvalue(), len(loaded_modules) + file_count
+        return mods.getvalue(), len(module_names)
 
     @staticmethod
     def _normalize_zip_path(raw_name: str) -> tuple[str, PurePosixPath]:

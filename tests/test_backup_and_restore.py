@@ -1402,6 +1402,37 @@ class ModuleFileIsolationTest(unittest.IsolatedAsyncioTestCase):
             with zipfile.ZipFile(io.BytesIO(outer.read("mods.zip"))) as inner:
                 self.assertEqual(sorted(inner.namelist()), ["Foo_123.py", "db_mods.json"])
 
+    def test_build_mods_zip_deduplicates_count_for_dlmod_saved_on_disk(self):
+        h = _make_backup_harness(self.tmpdir, tg_id=123)
+        h.db.update(
+            {
+                "LoaderMod": {
+                    "loaded_modules": {
+                        "WhoisMod": "https://example.com/whois.py",
+                        "DbOnlyMod": "https://example.com/dbonly.py",
+                    }
+                }
+            }
+        )
+        (h.loaded_mods_dir / "WhoisMod_123.py").write_bytes(b"# whois local copy\n")
+        (h.loaded_mods_dir / "LocalOnlyMod_123.py").write_bytes(b"# local only\n")
+
+        mods_bytes, count = h.mod._build_mods_zip()
+
+        self.assertEqual(count, 3)
+        with zipfile.ZipFile(io.BytesIO(mods_bytes)) as zf:
+            self.assertEqual(
+                sorted(zf.namelist()),
+                ["LocalOnlyMod_123.py", "WhoisMod_123.py", "db_mods.json"],
+            )
+            self.assertEqual(
+                orjson.loads(zf.read("db_mods.json")),
+                {
+                    "WhoisMod": "https://example.com/whois.py",
+                    "DbOnlyMod": "https://example.com/dbonly.py",
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

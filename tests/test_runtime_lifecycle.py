@@ -381,7 +381,7 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
 
     def make_external_loader(self):
         self.namespace.update({
-            "ast": ast, "hashlib": hashlib, "re": re,
+            "ast": ast, "hashlib": hashlib, "re": re, "shutil": shutil,
             "ModuleSpec": importlib.machinery.ModuleSpec,
             "loader": SimpleNamespace(
                 StringLoader=self.StringLoader,
@@ -389,6 +389,7 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
                 SelfUnload=self.namespace["SelfUnload"],
                 SelfSuspend=self.namespace["SelfSuspend"],
                 IMPORT_PIP_ALIASES=self.namespace["IMPORT_PIP_ALIASES"],
+                INTERNAL_IMPORT_PACKAGES=self.namespace["INTERNAL_IMPORT_PACKAGES"],
                 VALID_PIP_PACKAGES=self.namespace["VALID_PIP_PACKAGES"],
                 resolve_missing_requirement=self.namespace["resolve_missing_requirement"],
             ),
@@ -487,11 +488,23 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertFalse(expected_file.exists())
 
-        # 2. https:// with save_fs=True -> must NOT write file (DB-backed)
-        await self.registry.register_module(
-            spec, self.name, origin="https://example.org/mod.py", save_fs=True
-        )
-        self.assertFalse(expected_file.exists())
+        # 2. <core> and <file> with save_fs=True -> must NOT write file
+        for skipped_origin in ("<core>", "<file>"):
+            await self.registry.register_module(
+                spec, self.name, origin=skipped_origin, save_fs=True
+            )
+            self.assertFalse(expected_file.exists())
+            await self.registry._shutdown_module(self.registry.modules.pop(), "reset")
+
+        # 2b. https:// and http:// with save_fs=True -> write file & preserve origin
+        for url_origin in ("https://example.org/mod.py", "http://example.org/mod.py"):
+            mod_url = await self.registry.register_module(
+                spec, self.name, origin=url_origin, save_fs=True
+            )
+            self.assertEqual(mod_url.__origin__, url_origin)
+            self.assertTrue(expected_file.exists())
+            self.assertEqual(expected_file.read_text(encoding="utf-8"), source)
+            expected_file.unlink()
 
         # 3. <string> with save_fs=True -> writes file
         await self.registry.register_module(
@@ -521,6 +534,7 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         bind_methods(
             fresh_type, "heroku/loader.py", "Modules",
             (
+                "_get_saved_module_origins",
                 "_register_modules",
                 "register_module",
                 "save_module_fs",
@@ -556,10 +570,88 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(loaded), 1)
         self.assertEqual(len(fresh.modules), 1)
         self.assertEqual(loaded[0].__origin__, "<file>")
+        self.assertEqual(
+            sys.modules[type(loaded[0]).__module__].__loader__.get_source(None),
+            source,
+        )
         fresh.register_commands(loaded[0])
         self.assertIn("fhetaping", fresh.commands)
         self.assertEqual(await fresh.commands["fhetaping"](None), "pong")
         sys.modules.pop(loaded[0].__python_module__.__name__, None)
+
+        # 6. Restart with URL recorded in DB restores __origin__ and preserves get_source(None)
+        fresh.modules.clear()
+        fresh._db = SimpleNamespace(
+            get=lambda owner, key, default=None: (
+                {"FhetaSampleMod": "https://example.org/mod.py"}
+                if (owner, key) == ("LoaderMod", "loaded_modules")
+                else default
+            )
+        )
+        loaded_url = await fresh._register_modules(saved_files, "<file>")
+        self.assertEqual(len(loaded_url), 1)
+        self.assertEqual(loaded_url[0].__origin__, "https://example.org/mod.py")
+        self.assertEqual(
+            sys.modules[type(loaded_url[0]).__module__].__loader__.get_source(None),
+            source,
+        )
+        sys.modules.pop(loaded_url[0].__python_module__.__name__, None)
+
+        # 7. None, non-dict, or corrupt Database-like entries do not crash _register_modules
+        class CorruptDatabaseLike(dict):
+            def get(self, owner, key, default=None):
+                try:
+                    return self[owner][key]
+                except KeyError:
+                    return default
+
+        corrupt_db = CorruptDatabaseLike({"LoaderMod": "corrupt-not-a-dict"})
+        for bad_db in (
+            None,
+            SimpleNamespace(get=lambda owner, key, default=None: ["not", "a", "dict"]),
+            {"LoaderMod": "corrupt-plain-dict"},
+            corrupt_db,
+        ):
+            fresh.modules.clear()
+            fresh._db = bad_db
+            loaded_safe = await fresh._register_modules(saved_files, "<file>")
+            self.assertEqual(len(loaded_safe), 1)
+            self.assertEqual(loaded_safe[0].__origin__, "<file>")
+            sys.modules.pop(loaded_safe[0].__python_module__.__name__, None)
+
+    def test_register_watchers_removes_all_previous_watchers_on_reload(self):
+        register_watchers = load_definition(
+            "heroku/loader.py", "Modules.register_watchers", self.namespace
+        )
+        registry = SimpleNamespace(
+            watchers=[],
+            _tables_dirty=False,
+            client=SimpleNamespace(tg_id=1),
+            _is_module_disabled=lambda inst: False,
+        )
+
+        class MultiWatchMod:
+            async def w1(self, msg): ...
+            async def w2(self, msg): ...
+            async def w3(self, msg): ...
+
+        class OtherWatchMod:
+            async def ow(self, msg): ...
+
+        old_inst = MultiWatchMod()
+        old_inst.heroku_watchers = {"w1": old_inst.w1, "w2": old_inst.w2, "w3": old_inst.w3}
+        other_inst = OtherWatchMod()
+        other_inst.heroku_watchers = {"ow": other_inst.ow}
+
+        register_watchers(registry, old_inst)
+        register_watchers(registry, other_inst)
+        self.assertEqual(len(registry.watchers), 4)
+
+        new_inst = MultiWatchMod()
+        new_inst.heroku_watchers = {"w1": new_inst.w1}
+        register_watchers(registry, new_inst)
+
+        self.assertEqual(registry.watchers, [other_inst.ow, new_inst.w1])
 
     async def test_load_module_does_not_pip_install_internal_or_dotted_existing_submodules(self):
         external = self.make_external_loader()
@@ -685,6 +777,7 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
             bind_methods(
                 fresh_type, "heroku/loader.py", "Modules",
                 (
+                    "_get_saved_module_origins",
                     "_register_modules",
                     "register_module",
                     "save_module_fs",

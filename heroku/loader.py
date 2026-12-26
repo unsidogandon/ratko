@@ -727,6 +727,49 @@ class Modules:
 
         return loaded
 
+    def _get_saved_module_origins(self) -> dict[str, str]:
+        db = getattr(self, "_db", None)
+        if db is None:
+            return {}
+
+        raw_origins = None
+        if type(db) is dict:
+            loader_section = db.get("LoaderMod")
+            if isinstance(loader_section, dict):
+                raw_origins = loader_section.get("loaded_modules", {})
+        else:
+            getter = getattr(db, "get", None)
+            if callable(getter):
+                try:
+                    raw_origins = getter("LoaderMod", "loaded_modules", {})
+                except Exception:
+                    if isinstance(db, dict):
+                        with contextlib.suppress(Exception):
+                            loader_section = dict.get(db, "LoaderMod")
+                            if isinstance(loader_section, dict):
+                                raw_origins = loader_section.get("loaded_modules", {})
+                    if raw_origins is None:
+                        logger.warning(
+                            "Failed to read LoaderMod.loaded_modules from database",
+                            exc_info=True,
+                        )
+            elif isinstance(db, dict):
+                with contextlib.suppress(Exception):
+                    loader_section = dict.get(db, "LoaderMod")
+                    if isinstance(loader_section, dict):
+                        raw_origins = loader_section.get("loaded_modules", {})
+
+        if not isinstance(raw_origins, dict):
+            return {}
+
+        return {
+            key: value.strip()
+            for key, value in raw_origins.items()
+            if isinstance(key, str)
+            and isinstance(value, str)
+            and value.strip().lower().startswith(("http://", "https://"))
+        }
+
     async def _register_modules(
         self,
         modules: list,
@@ -736,6 +779,7 @@ class Modules:
             _heroku_client_id_logging_tag = copy.copy(self.client.tg_id)  # noqa: F841
 
         loaded = []
+        saved_origins = self._get_saved_module_origins() if origin == "<file>" else {}
 
         for mod in modules:
             # Yield to the event loop between modules: the loading is
@@ -760,7 +804,13 @@ class Modules:
                     origin=user_friendly_origin,
                 )
 
-                loaded += [await self.register_module(spec, module_name, origin)]
+                ret = await self.register_module(spec, module_name, origin)
+                if origin == "<file>" and saved_origins:
+                    saved_url = saved_origins.get(ret.__class__.__name__)
+                    if saved_url:
+                        ret.__origin__ = saved_url
+
+                loaded += [ret]
 
                 logger.debug("Successfully loaded %s from filesystem", module_name)
             except Exception as e:
@@ -901,14 +951,18 @@ class Modules:
 
     def save_module_fs(self, instance: Module) -> Path | None:
         origin = getattr(instance, "__origin__", "") or ""
-        if origin.lower().startswith(("http://", "https://", "<core", "<file")):
+        if origin.lower().startswith(("<core", "<file")):
+            return None
+
+        source = getattr(instance, "__source__", None)
+        if not source:
             return None
 
         Path(LOADED_MODULES_DIR).mkdir(parents=True, exist_ok=True)
         path = Path(LOADED_MODULES_DIR) / (
             f"{instance.__class__.__name__}_{self.client.tg_id}.py"
         )
-        main._atomic_write_text(path, instance.__source__)
+        main._atomic_write_text(path, source)
         logger.debug("Saved class %s to path %s", instance.__class__.__name__, path)
         return path
 
@@ -1157,7 +1211,7 @@ class Modules:
 
         self._tables_dirty = True
 
-        for _watcher in self.watchers:
+        for _watcher in list(self.watchers):
             if _watcher.__self__.__class__.__name__ == instance.__class__.__name__:
                 logger.debug("Removing watcher %s for update", _watcher)
                 self.watchers.remove(_watcher)
