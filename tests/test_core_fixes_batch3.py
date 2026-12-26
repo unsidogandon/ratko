@@ -2,6 +2,7 @@
 
 import asyncio
 import collections
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -694,6 +695,62 @@ class ApiProtectionForbiddenMethodsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("joinChannel", mod.config["forbidden_methods"])
         self.assertNotIn(CONSTRUCTORS["joinChannel"], client.forbidden_constructors)
         self.assertIn(CONSTRUCTORS["importChatInvite"], client.forbidden_constructors)
+
+    async def test_forbidden_method_blocked_with_non_dict_frame_locals_mapping(self):
+        # Simulates Python 3.13+ PEP 667 FrameLocalsProxy, which is a Mapping but not a dict.
+        class _FrameLocalsProxyStub(Mapping):
+            def __init__(self, data):
+                self._data = data
+
+            def __getitem__(self, key):
+                return self._data[key]
+
+            def __iter__(self):
+                return iter(self._data)
+
+            def __len__(self):
+                return len(self._data)
+
+        class FakeExternalMod(Module):
+            __origin__ = "<external>"
+
+        class FakeCoreMod(Module):
+            __origin__ = "<core>"
+
+        client = self._make_client()
+        forbidden_ctor = 0xDEADBEEF
+        client.forbid_constructor(forbidden_ctor)
+        req = SimpleNamespace(CONSTRUCTOR_ID=forbidden_ctor)
+
+        ext_locals = _FrameLocalsProxyStub({"self": FakeExternalMod()})
+        self.assertNotIsInstance(ext_locals, dict)
+        self.assertIsInstance(ext_locals, Mapping)
+        ext_frame_info = SimpleNamespace(frame=SimpleNamespace(f_locals=ext_locals))
+
+        with (
+            patch("heroku.tl_cache.inspect.stack", return_value=[ext_frame_info]),
+            patch(
+                "heroku.tl_cache.TelegramClient._call",
+                new=AsyncMock(return_value="SENT"),
+            ) as super_call,
+        ):
+            res = await client._call(None, req)
+            self.assertIsNone(res)
+            super_call.assert_not_awaited()
+
+        core_locals = _FrameLocalsProxyStub({"self": FakeCoreMod()})
+        core_frame_info = SimpleNamespace(frame=SimpleNamespace(f_locals=core_locals))
+
+        with (
+            patch("heroku.tl_cache.inspect.stack", return_value=[core_frame_info]),
+            patch(
+                "heroku.tl_cache.TelegramClient._call",
+                new=AsyncMock(return_value="SENT"),
+            ) as super_call,
+        ):
+            res = await client._call(None, req)
+            self.assertEqual(res, "SENT")
+            super_call.assert_awaited_once()
 
 
 class FormatFileSizeTest(unittest.TestCase):

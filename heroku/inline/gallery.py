@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import copy
 import functools
+import inspect
 import logging
 import os
 import time
@@ -354,7 +355,7 @@ class Gallery(InlineUnit):
                 photo_url = callback
             case _ if isinstance(callback, list):
                 photo_url = callback[0]
-            case _ if asyncio.iscoroutinefunction(callback):
+            case _ if inspect.iscoroutinefunction(callback):
                 photo_url = await callback()
             case _ if callable(callback):
                 photo_url = callback()

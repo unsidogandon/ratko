@@ -177,7 +177,7 @@ def _decrement_ratelimit(delay, data, key, severity):
     def inner():
         data[key] = max(0, data[key] - severity)
 
-    asyncio.get_event_loop().call_later(delay, inner)
+    asyncio.get_running_loop().call_later(delay, inner)
 
 
 class CommandDispatcher:

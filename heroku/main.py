@@ -17,6 +17,7 @@ import asyncio
 import collections
 import contextlib
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -537,7 +538,7 @@ class SuperList(list):
         for obj in self:
             attribute = getattr(obj, attr)
             if callable(attribute):
-                if asyncio.iscoroutinefunction(attribute):
+                if inspect.iscoroutinefunction(attribute):
 
                     async def foobar(*args, **kwargs):
                         return [await getattr(_, attr)(*args, **kwargs) for _ in self]

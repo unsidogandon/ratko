@@ -106,7 +106,11 @@ def run_sync(func, *args, **kwargs):
     :param func: Sync-only function to execute
     :return: Awaitable coroutine
     """
-    return asyncio.get_event_loop().run_in_executor(
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = asyncio.get_event_loop()
+    return loop.run_in_executor(
         None,
         functools.partial(func, *args, **kwargs),
     )
@@ -235,9 +239,9 @@ def get_iso_time() -> str:
     Get current time in ISO format
     :return: ISO formatted time string
     """
-    from datetime import datetime
+    from datetime import datetime, timezone
 
-    return datetime.utcnow().isoformat() + "Z"
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def safe_getattr(obj, attr, default=None):

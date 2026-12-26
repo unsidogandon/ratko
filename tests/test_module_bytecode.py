@@ -88,11 +88,14 @@ class CachedCompileTest(unittest.TestCase):
         with patch("builtins.compile", wraps=compile) as compile_spy:
             second = _cached_compile(b"two = 2\n", "<invalidate>")
             self.assertEqual(compile_spy.call_count, 1)
-        self.assertEqual(first.co_consts, (1, None))
-        self.assertEqual(second.co_consts, (2, None))
-        namespace = {}
-        exec(second, namespace)
-        self.assertEqual(namespace["two"], 2)
+        ns1 = {}
+        exec(first, ns1)
+        self.assertEqual(ns1["one"], 1)
+        self.assertNotIn("two", ns1)
+        ns2 = {}
+        exec(second, ns2)
+        self.assertEqual(ns2["two"], 2)
+        self.assertNotIn("one", ns2)
         # And the new source is now cached
         with patch("builtins.compile", side_effect=AssertionError):
             warm = _cached_compile(b"two = 2\n", "<invalidate>")

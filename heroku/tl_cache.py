@@ -17,7 +17,7 @@ import logging
 import sys
 import time
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from herokutl import TelegramClient
 from herokutl import helpers
@@ -1189,7 +1189,7 @@ class CustomTelegramClient(TelegramClient):
                     for frame_info in inspect.stack()
                     if hasattr(frame_info, "frame")
                     and hasattr(frame_info.frame, "f_locals")
-                    and isinstance(frame_info.frame.f_locals, dict)
+                    and isinstance(frame_info.frame.f_locals, Mapping)
                     and "self" in frame_info.frame.f_locals
                     and isinstance(frame_info.frame.f_locals["self"], Module)
                     and not getattr(

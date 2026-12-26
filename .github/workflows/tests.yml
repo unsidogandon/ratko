@@ -1,0 +1,58 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - "3.10"
+          - "3.11"
+          - "3.12"
+          - "3.13"
+          - "3.14"
+          - "3.15"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Bytecode compile check
+        run: python -m compileall -q heroku
+
+      - name: Shell syntax check
+        run: bash -n install.sh docker.sh banner.sh
+
+      - name: Run unittest suite
+        run: >
+          python -c 'import sys, unittest;
+          sys.argv = [sys.argv[0]];
+          suite = unittest.defaultTestLoader.discover("tests");
+          res = unittest.TextTestRunner(verbosity=1).run(suite);
+          sys.exit(0 if res.wasSuccessful() else 1)'
