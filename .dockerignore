@@ -183,8 +183,14 @@ heroku.log.*
 ratko.log.*
 config-*.json*.tmp
 config-*.json.corrupt-*
+config-*.json.migrated*
+config-*.db.corrupt-*
+config-*.db-journal
+config-*.db-wal
+config-*.db-shm
 *.bak-switch-*
 .config*.json*.tmp
+.config*.db*.tmp*
 unknown_errors.txt
 
 # Local backups, databases & secrets

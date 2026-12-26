@@ -32,6 +32,7 @@ from herokutl.tl.types import User
 from herokutl.utils import parse_phone
 
 from .. import loader, main, security, utils
+from ..database import Database
 from ..loader import LOADED_MODULES_PATH
 from .._internal import restart
 from ..inline.types import InlineCall
@@ -202,9 +203,9 @@ class HerokuWebMod(loader.Module):
                 lambda: redis.set(str(new_id), json.dumps(data, ensure_ascii=True))
             )
 
-        main._atomic_write_text(
-            Path(main.BASE_PATH) / f"config-{new_id}.json",
-            json.dumps(data, ensure_ascii=False, indent=4),
+        Database.write_sqlite_snapshot(
+            Path(main.BASE_PATH) / f"config-{new_id}.db",
+            data,
         )
 
     async def _save_switch_session(
@@ -259,9 +260,24 @@ class HerokuWebMod(loader.Module):
 
         suffix = int(time.time())
         base = Path(main.SESSIONS_DIR)
-        old_config = Path(main.BASE_PATH) / f"config-{old_id}.json"
+        db_base = Path(main.BASE_PATH)
+        old_db_file = db_base / f"config-{old_id}.db"
+        new_db_file = db_base / f"config-{new_id}.db"
+        old_config_files = {
+            *(
+                Path(f"{old_db_file}{sidecar}")
+                for sidecar in ("", "-journal", "-wal", "-shm")
+            ),
+            db_base / f"config-{old_id}.json",
+        }
+        new_config_files = {
+            *(
+                Path(f"{new_db_file}{sidecar}")
+                for sidecar in ("", "-journal", "-wal", "-shm")
+            ),
+            db_base / f"config-{new_id}.json",
+        }
         new_session = base / f"ratko-{new_id}.session"
-        new_config = Path(main.BASE_PATH) / f"config-{new_id}.json"
         old_session_bases = {
             Path(self._client.session.filename),
             base / f"ratko-{old_id}.session",
@@ -281,7 +297,7 @@ class HerokuWebMod(loader.Module):
             for session in new_session_bases
             for sidecar in ("", "-journal", "-wal", "-shm")
         }
-        new_files = {*new_session_files, new_config}
+        new_files = {*new_session_files, *new_config_files}
         redis = getattr(self._db, "_redis", None)
         redis_backup = None
 
@@ -292,11 +308,28 @@ class HerokuWebMod(loader.Module):
         archived = []
         moved_modules = []
 
+        flush_pending = getattr(self._db, "_flush_pending", None)
+        if callable(flush_pending):
+            flush_pending()
+        close_db = getattr(self._db, "close", None)
+        if callable(close_db):
+            close_db()
+
+        has_writes_blocked = hasattr(self._db, "_writes_blocked")
+        was_blocked = bool(getattr(self._db, "_writes_blocked", False))
+        if has_writes_blocked:
+            self._db._writes_blocked = True
+
         try:
             if redis:
                 redis_backup = await utils.run_sync(lambda: redis.get(str(new_id)))
 
-            for path in (*old_session_files, old_config, *new_session_files, new_config):
+            for path in (
+                *old_session_files,
+                *old_config_files,
+                *new_session_files,
+                *new_config_files,
+            ):
                 archived.append((path, self._archive_identity_file(path, suffix)))
 
             await self._copy_switch_db(new_id, db_data)
@@ -304,6 +337,8 @@ class HerokuWebMod(loader.Module):
             moved_modules = self._switch_loaded_modules(old_id, new_id, suffix)
         except Exception:
             logger.exception("Account switch migration failed")
+            if callable(close_db):
+                close_db()
             if redis:
                 if redis_backup is None:
                     await utils.run_sync(lambda: redis.delete(str(new_id)))
@@ -329,6 +364,8 @@ class HerokuWebMod(loader.Module):
                         "Failed to restore %s after switch failure",
                         original,
                     )
+            if has_writes_blocked:
+                self._db._writes_blocked = was_blocked
             raise
 
     async def schedule_restart(self, call, client, is_switch: bool = False):

@@ -15,6 +15,7 @@ import contextlib
 import copy
 import datetime
 import html
+import inspect
 import io
 import logging
 import math
@@ -262,6 +263,22 @@ class HerokuBackupMod(loader.Module):
         if callable(cancel_task):
             cancel_task()
 
+    @staticmethod
+    def _save_accepts_force(save_fn) -> bool:
+        try:
+            sig = inspect.signature(save_fn)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                return True
+            if param.name == "force" and param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                return True
+        return False
+
     async def _persist_db(self) -> bool:
         if getattr(self._db, "_redis", None) and callable(
             getattr(self._db, "remote_force_save", None)
@@ -273,6 +290,8 @@ class HerokuBackupMod(loader.Module):
             except Exception:
                 logger.exception("Failed to persist restored database to Redis")
                 return False
+        if self._save_accepts_force(self._db.save):
+            return bool(self._db.save(force=True))
         return bool(self._db.save())
 
     async def _apply_restore(
@@ -287,6 +306,26 @@ class HerokuBackupMod(loader.Module):
         prev_warned = bool(getattr(self._db, "_write_block_warned", False))
         prev_last_saved = getattr(self._db, "_last_saved_data", None)
         prev_redis_dirty = bool(getattr(self._db, "_redis_dirty", False))
+        has_saved_cells = hasattr(self._db, "_saved_cells")
+        prev_saved_cells = (
+            dict(self._db._saved_cells) if has_saved_cells else None
+        )
+        has_saved_owners = hasattr(self._db, "_saved_owners")
+        prev_saved_owners = (
+            set(self._db._saved_owners) if has_saved_owners else None
+        )
+        has_dirty_keys = hasattr(self._db, "_dirty_keys")
+        prev_dirty_keys = (
+            set(self._db._dirty_keys) if has_dirty_keys else None
+        )
+        has_full_sync = hasattr(self._db, "_full_sync_needed")
+        prev_full_sync = (
+            bool(self._db._full_sync_needed) if has_full_sync else False
+        )
+        has_replace_corrupt = hasattr(self._db, "_replace_corrupt_on_save")
+        prev_replace_corrupt = (
+            bool(self._db._replace_corrupt_on_save) if has_replace_corrupt else False
+        )
         prev_files: dict[Path, bytes | None] = {}
 
         if db_data is None and was_blocked:
@@ -344,6 +383,16 @@ class HerokuBackupMod(loader.Module):
                 self._db._last_saved_data = prev_last_saved
             if hasattr(self._db, "_redis_dirty"):
                 self._db._redis_dirty = prev_redis_dirty
+            if has_saved_cells:
+                self._db._saved_cells = prev_saved_cells
+            if has_saved_owners:
+                self._db._saved_owners = prev_saved_owners
+            if has_dirty_keys:
+                self._db._dirty_keys = prev_dirty_keys
+            if has_full_sync:
+                self._db._full_sync_needed = prev_full_sync
+            if has_replace_corrupt:
+                self._db._replace_corrupt_on_save = prev_replace_corrupt
             self._rollback_files(prev_files)
             raise
 

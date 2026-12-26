@@ -15,6 +15,8 @@ import os
 import random
 import re
 import shutil
+import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -117,7 +119,8 @@ class AtomicWriteTest(unittest.TestCase):
 
 class DatabasePersistenceTest(unittest.TestCase):
     def setUp(self):
-        self.writer = Mock()
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="ratko-db-perf-"))
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
         self.namespace = {
             "asyncio": asyncio,
             "collections": collections,
@@ -125,10 +128,14 @@ class DatabasePersistenceTest(unittest.TestCase):
             "copy": copy,
             "json": json,
             "orjson": orjson,
+            "os": os,
+            "Path": Path,
+            "sqlite3": sqlite3,
+            "stat": stat,
             "threading": threading,
             "time": time,
             "logger": Mock(),
-            "main": SimpleNamespace(_atomic_write_text=self.writer),
+            "main": SimpleNamespace(_atomic_write_text=Mock()),
             "utils": SimpleNamespace(is_serializable=is_serializable),
             "register_exit_flusher": Mock(),
             "register_secrets": Mock(),
@@ -138,26 +145,49 @@ class DatabasePersistenceTest(unittest.TestCase):
             load_definition("heroku/pointers.py", name, self.namespace)
         database = load_definition("heroku/database.py", "Database", self.namespace)
         self.db = database(SimpleNamespace(tg_id=1))
-        self.db._db_file = Path("unused-test-config.json")
+        self.db._db_file = self.tmpdir / "config-1.db"
+        self.addCleanup(self.db.close)
         self.db.update({"TestMod": {"value": 1, "nested": {"items": [1]}}})
 
-    def test_first_save_writes_the_current_snapshot(self):
+    def _read_db(self) -> dict:
+        conn = sqlite3.connect(str(self.db._db_file))
+        try:
+            result: dict = {}
+            has_owners = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owners'"
+                ).fetchone()
+                is not None
+            )
+            if has_owners:
+                for (owner,) in conn.execute("SELECT owner FROM owners").fetchall():
+                    result.setdefault(owner, {})
+            rows = conn.execute("SELECT owner, key, value FROM kv").fetchall()
+        finally:
+            conn.close()
+        for owner, key, raw in rows:
+            result.setdefault(owner, {})[key] = orjson.loads(raw)
+        return result
+
+    def test_first_save_writes_sqlite_wal_snapshot(self):
         self.assertTrue(self.db.save())
-        self.assertIsInstance(self.writer.call_args.args[1], bytes)
-        self.assertEqual(json.loads(self.writer.call_args.args[1]), dict(self.db))
-        self.assertEqual(len(self.db._revisions), 1)
+        self.assertTrue(self.db._db_file.exists())
+        self.assertEqual(stat.S_IMODE(self.db._db_file.stat().st_mode), 0o600)
+        mode = self.db._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(mode.lower(), "wal")
+        self.assertEqual(self._read_db(), dict(self.db))
 
     def test_snapshot_matches_stdlib_json_for_non_str_keys(self):
         self.db[12345] = {"inner": {678: "ok"}}
         self.assertTrue(self.db.save())
-        written = json.loads(self.writer.call_args.args[1])
+        written = self._read_db()
         self.assertEqual(written, json.loads(json.dumps(dict(self.db))))
         self.assertEqual(written["12345"]["inner"]["678"], "ok")
 
     def test_nan_values_are_saved_as_null(self):
         self.db["TestMod"]["value"] = float("nan")
         self.assertTrue(self.db.save())
-        written = json.loads(self.writer.call_args.args[1])
+        written = self._read_db()
         self.assertIsNone(written["TestMod"]["value"])
 
     def test_datetime_values_are_serialized_natively(self):
@@ -165,7 +195,7 @@ class DatabasePersistenceTest(unittest.TestCase):
 
         self.db["TestMod"]["value"] = datetime.datetime(2026, 1, 1, 12, 0)
         self.assertTrue(self.db.save())
-        written = json.loads(self.writer.call_args.args[1])
+        written = self._read_db()
         self.assertEqual(written["TestMod"]["value"], "2026-01-01T12:00:00")
 
     def test_unserializable_values_trigger_revision_restore(self):
@@ -175,91 +205,338 @@ class DatabasePersistenceTest(unittest.TestCase):
             self.db.save()
         self.assertEqual(self.db["TestMod"]["value"], 1)
 
-    def test_unchanged_periodic_saves_do_not_write_or_duplicate_revisions(self):
-        self.db.save()
-        self.db._next_revision_call = 0
-        for _ in range(3):
-            self.assertTrue(self.db.save())
-        self.writer.assert_called_once()
-        self.assertEqual(len(self.db._revisions), 1)
-
-    def test_direct_nested_changes_are_persisted(self):
-        self.db.save()
-        self.db["TestMod"]["nested"]["items"].append(2)
+    def test_incremental_single_key_write_does_not_rewrite_untouched_keys(self):
+        self.db["OtherMod"] = {"big": [1, 2, 3], "keep": "untouched"}
         self.assertTrue(self.db.save())
-        self.assertEqual(self.writer.call_count, 2)
-        self.assertEqual(
-            json.loads(self.writer.call_args.args[1])["TestMod"]["nested"]["items"],
-            [1, 2],
+
+        # Track SQLite row writes via a temporary audit table + triggers
+        self.db._conn.execute(
+            "CREATE TEMP TABLE _write_log (owner TEXT, key TEXT)"
+        )
+        self.db._conn.execute(
+            "CREATE TEMP TRIGGER _log_ins AFTER INSERT ON kv "
+            "BEGIN INSERT INTO _write_log VALUES (NEW.owner, NEW.key); END"
+        )
+        self.db._conn.execute(
+            "CREATE TEMP TRIGGER _log_upd AFTER UPDATE ON kv "
+            "BEGIN INSERT INTO _write_log VALUES (NEW.owner, NEW.key); END"
         )
 
+        # Also verify orjson.dumps is only called for the single dirty key
+        real_dumps = orjson.dumps
+        serialized_values = []
+
+        def spy_dumps(obj, **kwargs):
+            serialized_values.append(obj)
+            return real_dumps(obj, **kwargs)
+
+        self.namespace["orjson"] = SimpleNamespace(
+            dumps=spy_dumps,
+            loads=orjson.loads,
+            JSONDecodeError=orjson.JSONDecodeError,
+            OPT_NON_STR_KEYS=orjson.OPT_NON_STR_KEYS,
+        )
+
+        loop = Mock()
+        self.namespace["asyncio"] = SimpleNamespace(get_running_loop=lambda: loop)
+        self.assertTrue(self.db.set("TestMod", "value", 2))
+        self.db._flush()
+
+        written_rows = self.db._conn.execute(
+            "SELECT owner, key FROM _write_log"
+        ).fetchall()
+        self.assertEqual(written_rows, [("TestMod", "value")])
+        self.assertEqual(serialized_values, [2])
+        self.assertEqual(self._read_db()["TestMod"]["value"], 2)
+        self.assertEqual(self._read_db()["OtherMod"]["keep"], "untouched")
+
+        # Sync no-loop set() fallback also uses the incremental fast path
+        serialized_values.clear()
+        self.db._conn.execute("DELETE FROM _write_log")
+        self.namespace["asyncio"] = SimpleNamespace(
+            get_running_loop=Mock(side_effect=RuntimeError("no loop"))
+        )
+        self.assertTrue(self.db.set("BrandNewMod", "flag", True))
+        self.assertEqual(
+            self.db._conn.execute("SELECT owner, key FROM _write_log").fetchall(),
+            [("BrandNewMod", "flag")],
+        )
+        self.assertEqual(serialized_values, [True])
+        self.assertEqual(self._read_db()["BrandNewMod"], {"flag": True})
+
+    def test_explicit_save_catches_mixed_dirty_keys_and_nested_edits_and_cancels_timer(self):
+        self.db["OtherMod"] = {"items": [1]}
+        self.assertTrue(self.db.save())
+
+        handle = Mock()
+        loop = Mock()
+        loop.call_later.return_value = handle
+        self.namespace["asyncio"] = SimpleNamespace(get_running_loop=lambda: loop)
+
+        # Mix a debounced set() with a direct nested mutation on another owner
+        self.assertTrue(self.db.set("TestMod", "value", 2))
+        self.db["OtherMod"]["items"].append("new")
+        self.assertTrue(self.db._save_scheduled)
+        self.assertIs(self.db._save_handle, handle)
+
+        # Explicit save() must persist BOTH and cancel the scheduled debounce timer
+        self.assertTrue(self.db.save())
+        handle.cancel.assert_called_once()
+        self.assertFalse(self.db._save_scheduled)
+        self.assertIsNone(self.db._save_handle)
+
+        persisted = self._read_db()
+        self.assertEqual(persisted["TestMod"]["value"], 2)
+        self.assertEqual(persisted["OtherMod"]["items"], [1, "new"])
+
+    def test_base_exception_rolls_back_transaction_and_allows_subsequent_exit_flush(self):
+        self.assertTrue(self.db.save())
+        self.db["TestMod"]["value"] = 99
+        real_conn = self.db._conn
+
+        class InterruptingConn:
+            @property
+            def in_transaction(self):
+                return real_conn.in_transaction
+
+            def execute(self, sql, *args):
+                return real_conn.execute(sql, *args)
+
+            def executemany(self, sql, seq):
+                raise KeyboardInterrupt("simulated SIGINT")
+
+            def close(self):
+                return real_conn.close()
+
+        self.db._conn = InterruptingConn()
+        with self.assertRaises(KeyboardInterrupt):
+            self.db.save()
+
+        self.assertFalse(real_conn.in_transaction)
+        self.assertEqual(self._read_db()["TestMod"]["value"], 1)
+
+        # Subsequent exit flush on the same connection succeeds cleanly
+        self.db._conn = real_conn
+        self.db._flush_pending()
+        self.assertIsNone(self.db._conn)
+        self.assertEqual(self._read_db()["TestMod"]["value"], 99)
+
+    def test_failed_rollback_closes_wedged_connection_and_next_save_recovers(self):
+        self.assertTrue(self.db.save())
+        self.db["TestMod"]["value"] = 42
+        real_conn = self.db._conn
+        closed = []
+
+        class WedgedConn:
+            @property
+            def in_transaction(self):
+                return real_conn.in_transaction
+
+            def execute(self, sql, *args):
+                if sql in ("COMMIT", "ROLLBACK"):
+                    raise sqlite3.OperationalError(f"{sql} failed")
+                return real_conn.execute(sql, *args)
+
+            def executemany(self, sql, seq):
+                return real_conn.executemany(sql, seq)
+
+            def close(self):
+                closed.append(True)
+                return real_conn.close()
+
+        self.db._conn = WedgedConn()
+        self.assertFalse(self.db.save())
+        self.assertIsNone(self.db._conn)
+        self.assertTrue(closed)
+        self.assertEqual(self._read_db()["TestMod"]["value"], 1)
+
+        # Next save opens a fresh connection and persists cleanly
+        self.assertTrue(self.db.save())
+        self.assertIsNotNone(self.db._conn)
+        self.assertEqual(self._read_db()["TestMod"]["value"], 42)
+
+    def test_externally_closed_conn_recovers_without_programming_error(self):
+        self.assertTrue(self.db.save())
+        self.assertIsNotNone(self.db._conn)
+
+        # Full save path with externally closed connection
+        self.db._conn.close()
+        self.db["TestMod"]["value"] = 77
+        self.assertFalse(self.db.save())
+        self.assertIsNone(self.db._conn)
+        self.assertEqual(self._read_db()["TestMod"]["value"], 1)
+
+        # Subsequent save reopens and persists cleanly
+        self.assertTrue(self.db.save())
+        self.assertIsNotNone(self.db._conn)
+        self.assertEqual(self._read_db()["TestMod"]["value"], 77)
+
+        # Incremental save path with externally closed connection
+        loop = Mock()
+        self.namespace["asyncio"] = SimpleNamespace(get_running_loop=lambda: loop)
+        self.assertTrue(self.db.set("TestMod", "inc", 88))
+        self.db._conn.close()
+        self.assertFalse(self.db.save(_incremental=True))
+        self.assertIsNone(self.db._conn)
+        self.assertNotIn("inc", self._read_db()["TestMod"])
+
+        self.assertTrue(self.db.save(_incremental=True))
+        self.assertIsNotNone(self.db._conn)
+        self.assertEqual(self._read_db()["TestMod"]["inc"], 88)
+
+    def test_ior_operator_marks_full_sync_and_persists_on_debounced_flush(self):
+        self.assertTrue(self.db.save())
+        self.assertFalse(self.db._full_sync_needed)
+
+        loop = Mock()
+        self.namespace["asyncio"] = SimpleNamespace(get_running_loop=lambda: loop)
+        self.assertTrue(self.db.set("TestMod", "value", 2))
+        self.assertFalse(self.db._full_sync_needed)
+
+        self.db |= {"PipeMod": {"k": 1}}
+        self.assertTrue(self.db._full_sync_needed)
+
+        self.db._flush()
+        self.assertFalse(self.db._full_sync_needed)
+        persisted = self._read_db()
+        self.assertEqual(persisted["TestMod"]["value"], 2)
+        self.assertEqual(persisted["PipeMod"], {"k": 1})
+
+    def test_unchanged_periodic_saves_do_not_write_to_sqlite(self):
+        self.assertTrue(self.db.save())
+        before_changes = self.db._conn.total_changes
+        for _ in range(3):
+            self.assertTrue(self.db.save())
+        self.assertEqual(self.db._conn.total_changes, before_changes)
+
+    def test_direct_nested_changes_and_dict_mutations_are_persisted(self):
+        self.assertTrue(self.db.save())
+        self.db["TestMod"]["nested"]["items"].append(2)
+        self.assertTrue(self.db.save())
+        self.assertEqual(self._read_db()["TestMod"]["nested"]["items"], [1, 2])
+
+        self.db["ExtraMod"] = {"temp": True}
+        self.assertTrue(self.db.save())
+        self.assertEqual(self._read_db()["ExtraMod"], {"temp": True})
+
+        del self.db["ExtraMod"]
+        self.assertTrue(self.db.save())
+        self.assertNotIn("ExtraMod", self._read_db())
+
     def test_failed_write_is_retried_even_when_content_is_unchanged(self):
-        self.writer.side_effect = OSError("test write failure")
+        real_open = self.db._open_sqlite
+        self.db._open_sqlite = Mock(side_effect=OSError("test write failure"))
         self.assertFalse(self.db.save())
         self.assertIsNone(self.db._last_saved_data)
-        self.writer.side_effect = None
+        self.db._open_sqlite = real_open
         self.assertTrue(self.db.save())
-        self.assertEqual(self.writer.call_count, 2)
+        self.assertEqual(self._read_db(), dict(self.db))
 
     def test_failed_changed_write_keeps_the_last_successful_snapshot(self):
-        self.db.save()
-        original = self.db._last_saved_data
-        self.db["TestMod"]["value"] = 2
-        self.writer.side_effect = OSError("test write failure")
-        self.assertFalse(self.db.save())
-        self.assertEqual(self.db._last_saved_data, original)
-        self.writer.side_effect = None
         self.assertTrue(self.db.save())
-        self.assertEqual(self.writer.call_count, 3)
+        original_cells = dict(self.db._saved_cells)
+        self.db["TestMod"]["value"] = 2
+
+        real_conn = self.db._conn
+
+        class FailingConn:
+            def execute(self, sql, *args):
+                if sql == "COMMIT":
+                    raise sqlite3.OperationalError("test write failure")
+                return real_conn.execute(sql, *args)
+
+            def executemany(self, sql, seq):
+                return real_conn.executemany(sql, seq)
+
+            def close(self):
+                return real_conn.close()
+
+        self.db._conn = FailingConn()
+        self.assertFalse(self.db.save())
+        self.assertEqual(self.db._saved_cells, original_cells)
+        self.assertEqual(self._read_db()["TestMod"]["value"], 1)
+
+        self.db._conn = real_conn
+        self.assertTrue(self.db.save())
+        self.assertEqual(self._read_db()["TestMod"]["value"], 2)
 
     def test_read_invalidates_the_saved_snapshot_cache(self):
-        self.db.save()
-        self.db._update_from_read(dict(self.db))
         self.assertTrue(self.db.save())
-        self.assertEqual(self.writer.call_count, 2)
+        self.db._update_from_read(dict(self.db))
+        self.assertIsNone(self.db._last_saved_data)
+        self.assertTrue(self.db._full_sync_needed)
+        self.assertTrue(self.db.save())
+        self.assertEqual(self._read_db(), dict(self.db))
 
-    def test_exit_flush_includes_unscheduled_nested_changes(self):
-        self.db.save()
+    def test_exit_flush_includes_unscheduled_nested_changes_and_closes(self):
+        self.assertTrue(self.db.save())
         self.db["TestMod"]["nested"]["items"].append(2)
         self.assertFalse(self.db._save_scheduled)
         self.db._flush_pending()
-        self.assertEqual(self.writer.call_count, 2)
+        self.assertIsNone(self.db._conn)
+        self.assertEqual(self._read_db()["TestMod"]["nested"]["items"], [1, 2])
 
-    def test_exit_flush_skips_an_unchanged_snapshot(self):
-        self.db.save()
+    def test_exit_flush_skips_writes_on_unchanged_snapshot_and_closes(self):
+        self.assertTrue(self.db.save())
+        real_conn = self.db._conn
+        begin_calls = []
+
+        class SpyConn:
+            def execute(self, sql, *args):
+                if sql == "BEGIN IMMEDIATE":
+                    begin_calls.append(sql)
+                return real_conn.execute(sql, *args)
+
+            def executemany(self, sql, seq):
+                return real_conn.executemany(sql, seq)
+
+            def close(self):
+                return real_conn.close()
+
+        self.db._conn = SpyConn()
         self.db._flush_pending()
-        self.writer.assert_called_once()
+        self.assertIsNone(self.db._conn)
+        self.assertEqual(begin_calls, [])
+        self.assertEqual(self._read_db(), dict(self.db))
 
     def test_exit_flush_skips_an_uninitialized_database(self):
         del self.db._db_file
         self.db._flush_pending()
-        self.writer.assert_not_called()
+        self.assertIsNone(self.db._conn)
+        self.assertFalse((self.tmpdir / "config-1.db").exists())
 
     def test_debounce_coalesces_changes_and_exit_flush_avoids_a_second_write(self):
+        handle = Mock()
         loop = Mock()
+        loop.call_later.return_value = handle
         self.namespace["asyncio"] = SimpleNamespace(get_running_loop=lambda: loop)
         self.db.set("TestMod", "first", 1)
         self.db.set("TestMod", "second", 2)
         loop.call_later.assert_called_once_with(0.5, self.db._flush)
         self.db._flush_pending()
+        handle.cancel.assert_called_once()
+        self.assertIsNone(self.db._conn)
+        self.assertEqual(self._read_db()["TestMod"]["first"], 1)
+        self.assertEqual(self._read_db()["TestMod"]["second"], 2)
+
+        # Even if a stale timer callback fired afterwards, zero SQLite writes occur
+        self.db._open_sqlite = Mock(side_effect=AssertionError("should not reopen DB"))
         loop.call_later.call_args.args[1]()
-        self.writer.assert_called_once()
-        saved = json.loads(self.writer.call_args.args[1])["TestMod"]
-        self.assertEqual((saved["first"], saved["second"]), (1, 2))
+        self.db._open_sqlite.assert_not_called()
 
     def test_pointer_updates_are_saved(self):
         loop = Mock()
         self.namespace["asyncio"] = SimpleNamespace(get_running_loop=lambda: loop)
         self.db.pointer("TestMod", "nested", {}).update({"extra": True})
         self.db._flush_pending()
-        self.assertTrue(json.loads(self.writer.call_args.args[1])["TestMod"]["nested"]["extra"])
+        self.assertTrue(self._read_db()["TestMod"]["nested"]["extra"])
 
     def test_redis_is_not_short_circuited_by_the_local_snapshot_cache(self):
         self.db._redis = object()
         self.db._saving_task = object()
         self.db._last_saved_data = json.dumps(self.db)
         self.assertTrue(self.db.save())
-        self.writer.assert_not_called()
+        self.assertFalse(self.db._db_file.exists())
 
     def test_get_nocopy_returns_the_stored_object_without_copying(self):
         value = {"list": [1, 2]}
@@ -275,7 +552,9 @@ class DatabasePersistenceTest(unittest.TestCase):
             self.db.get_nocopy("TestMod", "missing", "fallback"), "fallback"
         )
 
-    def test_revision_history_is_capped_at_two(self):
+    def test_redis_revision_history_is_capped_at_two(self):
+        self.db._redis = object()
+        self.db._saving_task = object()
         for value in (1, 2, 3, 4):
             self.db["TestMod"]["value"] = value
             self.db._next_revision_call = 0

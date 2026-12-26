@@ -18,6 +18,8 @@ import json
 import logging
 import os
 import re
+import sqlite3
+import stat
 import threading
 import time
 import typing
@@ -90,6 +92,21 @@ class NoContentChannel(Exception):
 
 
 class Database(dict):
+    _SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+    _KV_TABLE_SQL = (
+        "CREATE TABLE IF NOT EXISTS kv ("
+        "owner TEXT NOT NULL, "
+        "key TEXT NOT NULL, "
+        "value BLOB NOT NULL, "
+        "PRIMARY KEY (owner, key)"
+        ") WITHOUT ROWID"
+    )
+    _OWNERS_TABLE_SQL = (
+        "CREATE TABLE IF NOT EXISTS owners ("
+        "owner TEXT PRIMARY KEY"
+        ") WITHOUT ROWID"
+    )
+
     def __init__(self, client: CustomTelegramClient):
         super().__init__()
         self._client: CustomTelegramClient = client
@@ -97,7 +114,7 @@ class Database(dict):
         self._revisions: list[bytes] = []
         self._save_scheduled: bool = False
         self._save_handle: asyncio.Handle | None = None
-        self._last_saved_data: bytes | str | None = None
+        self._last_saved_data: bytes | str | bool | None = None
         self._me: User = None
         self._redis: typing.Any = None
         self._saving_task: asyncio.Future = None
@@ -107,16 +124,308 @@ class Database(dict):
         self._redis_save_seq: int = 0
         self._redis_written_seq: int = 0
         self._redis_write_lock = threading.Lock()
+        self._sqlite_lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._saved_cells: dict[tuple[str, str], bytes] = {}
+        self._saved_owners: set[str] = set()
+        self._dirty_keys: set[tuple[str, str]] = set()
+        self._full_sync_needed: bool = False
+        self._wal_chmodded: bool = False
+        self._replace_corrupt_on_save: bool = False
 
         register_exit_flusher(self._flush_pending)
 
     def __repr__(self):
         return object.__repr__(self)
 
+    def _legacy_json_path(self) -> Path | None:
+        db_file = getattr(self, "_db_file", None)
+        if db_file is None:
+            return None
+        db_path = Path(db_file)
+        if db_path.suffix == ".db":
+            return db_path.with_suffix(".json")
+        return None
+
+    @classmethod
+    def _chmod_sqlite_files(cls, path: Path) -> None:
+        for suffix in ("", *cls._SQLITE_SIDECARS):
+            candidate = Path(f"{path}{suffix}")
+            if candidate.exists() and not candidate.is_symlink():
+                with contextlib.suppress(OSError):
+                    os.chmod(candidate, 0o600)
+
+    @classmethod
+    def _unlink_sqlite_files(cls, path: Path) -> None:
+        for suffix in ("", *cls._SQLITE_SIDECARS):
+            candidate = Path(f"{path}{suffix}")
+            if candidate.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                candidate.unlink(missing_ok=True)
+
+    @classmethod
+    def _has_symlink_path_or_sidecar(cls, path: Path) -> Path | None:
+        db_path = Path(path)
+        if db_path.is_symlink():
+            return db_path
+        for suffix in cls._SQLITE_SIDECARS:
+            sidecar = Path(f"{db_path}{suffix}")
+            if sidecar.is_symlink():
+                return sidecar
+        return None
+
+    @classmethod
+    def _open_sqlite(
+        cls,
+        path: Path,
+        *,
+        create_schema: bool = True,
+    ) -> sqlite3.Connection:
+        db_path = Path(path)
+        if db_path.is_symlink():
+            raise ValueError(f"Refusing to open DB through a symlink: {db_path}")
+        for suffix in cls._SQLITE_SIDECARS:
+            sidecar = Path(f"{db_path}{suffix}")
+            if sidecar.is_symlink():
+                raise ValueError(
+                    f"Refusing to open DB with symlinked sidecar: {sidecar}"
+                )
+
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            str(db_path),
+            timeout=30.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            if create_schema:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute(cls._KV_TABLE_SQL)
+                conn.execute(cls._OWNERS_TABLE_SQL)
+                cls._chmod_sqlite_files(db_path)
+        except BaseException:
+            with contextlib.suppress(Exception):
+                conn.close()
+            raise
+        return conn
+
+    def _get_sqlite_lock(self) -> threading.RLock:
+        lock = getattr(self, "_sqlite_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._sqlite_lock = lock
+        return lock
+
+    def _ensure_conn(self) -> sqlite3.Connection:
+        with self._get_sqlite_lock():
+            db_path = Path(self._db_file)
+            if self._conn is not None and not db_path.exists():
+                self.close()
+            if self._conn is None:
+                self._conn = self._open_sqlite(db_path, create_schema=True)
+                self._wal_chmodded = False
+            return self._conn
+
+    def close(self) -> None:
+        """Checkpoint WAL and close the local SQLite connection if open."""
+        with self._get_sqlite_lock():
+            conn = getattr(self, "_conn", None)
+            if conn is None:
+                return
+            self._conn = None
+            self._wal_chmodded = False
+            try:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+
+    def _abort_transaction(self, conn: sqlite3.Connection | None) -> None:
+        if conn is None:
+            return
+        with self._get_sqlite_lock():
+            rollback_failed = False
+            try:
+                in_tx = getattr(conn, "in_transaction", True)
+            except Exception:
+                in_tx = False
+                rollback_failed = True
+            if in_tx:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    rollback_failed = True
+            still_in_tx = False
+            if not rollback_failed:
+                try:
+                    still_in_tx = bool(getattr(conn, "in_transaction", False))
+                except Exception:
+                    still_in_tx = True
+            if rollback_failed or still_in_tx:
+                if conn is self._conn:
+                    self.close()
+                else:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+
+    @staticmethod
+    def _serialize_snapshot_cells(
+        data: dict,
+    ) -> tuple[dict[tuple[str, str], bytes], set[str]]:
+        cells: dict[tuple[str, str], bytes] = {}
+        owners: set[str] = set()
+        for owner, section in data.items():
+            owners.add(owner)
+            for key, value in section.items():
+                cells[(owner, key)] = orjson.dumps(
+                    value, option=orjson.OPT_NON_STR_KEYS
+                )
+        return cells, owners
+
+    @classmethod
+    def _write_sqlite_cells_atomic(
+        cls,
+        path: Path,
+        cells: dict[tuple[str, str], bytes],
+        owners: set[str],
+        *,
+        open_sqlite=None,
+    ) -> None:
+        """Atomically write a complete SQLite WAL DB via a private 0o600 temp sibling."""
+        target = Path(path)
+        bad_symlink = cls._has_symlink_path_or_sidecar(target)
+        if bad_symlink is not None:
+            raise ValueError(
+                f"Refusing to write DB through symlink: {bad_symlink}"
+            )
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        flags = (
+            os.O_CREAT
+            | os.O_EXCL
+            | os.O_RDWR
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        tmp_path = None
+        for attempt in range(100):
+            candidate = target.parent / (
+                f".{target.name}.{os.getpid()}-{threading.get_ident()}-"
+                f"{time.time_ns()}-{attempt}.tmp"
+            )
+            try:
+                fd = os.open(candidate, flags, 0o600)
+            except FileExistsError:
+                continue
+            try:
+                if hasattr(os, "fchmod"):
+                    with contextlib.suppress(OSError):
+                        os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            tmp_path = candidate
+            break
+
+        if tmp_path is None:
+            raise OSError(f"Failed to allocate unique temporary DB file for {target}")
+
+        opener = cls._open_sqlite if open_sqlite is None else open_sqlite
+        rows = [(owner, key, blob) for (owner, key), blob in cells.items()]
+        owner_rows = [(owner,) for owner in sorted(owners)]
+
+        conn = None
+        try:
+            conn = opener(tmp_path, create_schema=True)
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM kv")
+            conn.execute("DELETE FROM owners")
+            if owner_rows:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO owners (owner) VALUES (?)",
+                    owner_rows,
+                )
+            if rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO kv (owner, key, value) VALUES (?, ?, ?)",
+                    rows,
+                )
+            conn.execute("COMMIT")
+            checkpoint = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if (
+                checkpoint is None
+                or checkpoint[0] != 0
+                or checkpoint[1] < 0
+                or checkpoint[1] != checkpoint[2]
+            ):
+                raise RuntimeError(
+                    f"SQLite WAL checkpoint failed or incomplete: {checkpoint!r}"
+                )
+            conn.close()
+            conn = None
+
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_path, 0o600)
+            with open(tmp_path, "rb") as handle:
+                os.fsync(handle.fileno())
+
+            bad_symlink = cls._has_symlink_path_or_sidecar(target)
+            if bad_symlink is not None:
+                raise ValueError(
+                    f"Refusing to write DB through symlink: {bad_symlink}"
+                )
+            for suffix in cls._SQLITE_SIDECARS:
+                sidecar = Path(f"{target}{suffix}")
+                if not sidecar.is_symlink():
+                    with contextlib.suppress(OSError):
+                        sidecar.unlink(missing_ok=True)
+
+            os.replace(tmp_path, target)
+
+            for suffix in cls._SQLITE_SIDECARS:
+                tmp_sidecar = Path(f"{tmp_path}{suffix}")
+                if not tmp_sidecar.is_symlink():
+                    with contextlib.suppress(OSError):
+                        tmp_sidecar.unlink(missing_ok=True)
+
+            cls._chmod_sqlite_files(target)
+            if hasattr(os, "O_DIRECTORY"):
+                with contextlib.suppress(OSError):
+                    directory = os.open(target.parent, os.O_DIRECTORY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+        except BaseException:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    if getattr(conn, "in_transaction", True):
+                        conn.execute("ROLLBACK")
+                with contextlib.suppress(Exception):
+                    conn.close()
+            cls._unlink_sqlite_files(tmp_path)
+            raise
+
+    @classmethod
+    def write_sqlite_snapshot(cls, path: Path, data: dict) -> None:
+        """Write a complete validated database dict into a fresh SQLite WAL DB atomically."""
+        if not cls._validate_db_schema(data):
+            raise ValueError("Invalid database schema")
+        cells, owners = cls._serialize_snapshot_cells(data)
+        cls._write_sqlite_cells_atomic(path, cells, owners)
+
     def unblock_writes(self) -> None:
         """Lift write protection after an explicit recovery/restore operation."""
-        self._writes_blocked = False
-        self._write_block_warned = False
+        with self._get_sqlite_lock():
+            self._writes_blocked = False
+            self._write_block_warned = False
+            if self._conn is None and not self._redis:
+                self._replace_corrupt_on_save = True
+                self._last_saved_data = None
+                self._full_sync_needed = True
 
     def _warn_writes_blocked(self) -> None:
         if not self._write_block_warned:
@@ -138,9 +447,55 @@ class Database(dict):
                 return False
         return True
 
-    def _backup_corrupt_file(self) -> Path | None:
-        """Preserve a corrupt local DB file as a 0o600 sibling .corrupt-* copy."""
-        db_file = getattr(self, "_db_file", None)
+    @staticmethod
+    def _write_exclusive_copy(raw: bytes, target: Path) -> bool:
+        """Write raw bytes to target using O_CREAT|O_EXCL|O_NOFOLLOW, 0o600, and fsync."""
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        try:
+            fd = os.open(target, flags, 0o600)
+        except OSError:
+            logger.exception("Failed to create corrupt database backup %s", target)
+            return False
+
+        try:
+            handle = os.fdopen(fd, "wb")
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+            logger.exception("Failed to open corrupt database backup %s", target)
+            return False
+
+        try:
+            with handle:
+                handle.write(raw)
+                handle.flush()
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), 0o600)
+                os.fsync(handle.fileno())
+            if not hasattr(os, "fchmod"):
+                os.chmod(target, 0o600)
+        except OSError:
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+            logger.exception("Failed to write corrupt database backup %s", target)
+            return False
+
+        return True
+
+    def _backup_corrupt_file(
+        self, source_path: Path | None = None
+    ) -> Path | None:
+        """Preserve a corrupt local DB file (and SQLite sidecars) as a 0o600 .corrupt-* copy."""
+        db_file = (
+            source_path if source_path is not None else getattr(self, "_db_file", None)
+        )
         if db_file is None:
             return None
         db_path = Path(db_file)
@@ -216,6 +571,27 @@ class Database(dict):
             )
             return None
 
+        if db_path.suffix == ".db":
+            for sidecar in self._SQLITE_SIDECARS:
+                sidecar_src = Path(f"{db_path}{sidecar}")
+                if (
+                    sidecar_src.is_symlink()
+                    or not sidecar_src.exists()
+                    or not sidecar_src.is_file()
+                ):
+                    continue
+                try:
+                    sidecar_raw = sidecar_src.read_bytes()
+                except OSError:
+                    logger.exception(
+                        "Failed to read corrupt database sidecar %s for backup",
+                        sidecar_src,
+                    )
+                    continue
+                self._write_exclusive_copy(
+                    sidecar_raw, Path(f"{backup_path}{sidecar}")
+                )
+
         if hasattr(os, "O_DIRECTORY"):
             with contextlib.suppress(OSError):
                 directory = os.open(backup_path.parent, os.O_DIRECTORY)
@@ -225,6 +601,42 @@ class Database(dict):
                     os.close(directory)
 
         return backup_path
+
+    @staticmethod
+    def _archive_migrated_json(legacy_json: Path) -> Path | None:
+        """Rename a migrated legacy JSON file to a non-clobbering .migrated sibling."""
+        candidate = legacy_json.with_name(f"{legacy_json.name}.migrated")
+        if candidate.exists() or candidate.is_symlink():
+            timestamp = time.strftime("%Y%m%d-%H%M%S")
+            base_name = f"{legacy_json.name}.migrated-{timestamp}"
+            candidate = None
+            for counter in range(1000):
+                suffix = "" if counter == 0 else f"-{counter}"
+                probe = legacy_json.parent / f"{base_name}{suffix}"
+                if not probe.exists() and not probe.is_symlink():
+                    candidate = probe
+                    break
+            if candidate is None:
+                logger.warning(
+                    "Could not allocate unique .migrated filename for %s", legacy_json
+                )
+                return None
+
+        try:
+            with contextlib.suppress(OSError):
+                os.chmod(legacy_json, 0o600)
+            legacy_json.rename(candidate)
+            with contextlib.suppress(OSError):
+                os.chmod(candidate, 0o600)
+        except OSError:
+            logger.warning(
+                "Failed to rename migrated legacy database %s to %s",
+                legacy_json,
+                candidate,
+                exc_info=True,
+            )
+            return None
+        return candidate
 
     def _has_active_saving_task(self) -> bool:
         task = self._saving_task
@@ -363,7 +775,7 @@ class Database(dict):
         if os.environ.get("REDIS_URL") or main.get_config_key("redis_uri"):
             await self.redis_init()
 
-        self._db_file = main.BASE_PATH / f"config-{self._client.tg_id}.json"
+        self._db_file = main.BASE_PATH / f"config-{self._client.tg_id}.db"
         self.read()
         if self._migrate_ratko_owners():
             self.save()
@@ -562,73 +974,352 @@ class Database(dict):
             self._update_from_read(parsed)
             return
 
-        try:
-            db = self._db_file.read_text(encoding="utf-8")
-            if re.search(r'"(hikka\.)(\S+\":)', db):
-                logging.warning("Converting db after update")
-                db = re.sub(r"(hikka\.)(\S+\":)", lambda m: "heroku." + m.group(2), db)
-            if re.search(r'"(legacy\.)(\S+\":)', db):
-                logging.warning("Converting db after update")
-                db = re.sub(r"(legacy\.)(\S+\":)", lambda m: "heroku." + m.group(2), db)
-            parsed = json.loads(db)
-        except FileNotFoundError:
-            logger.debug("Database file not found, creating new one...")
-            self._writes_blocked = False
-            self._write_block_warned = False
-            return
-        except (
-            json.decoder.JSONDecodeError,
-            UnicodeDecodeError,
-            OSError,
-            RecursionError,
-        ) as exc:
-            backup = None if isinstance(exc, OSError) else self._backup_corrupt_file()
-            self._writes_blocked = True
-            self._write_block_warned = False
-            if backup is not None:
-                logger.exception(
-                    "Database read failed! Saved corrupt copy to %s and blocked "
-                    "writes to prevent data loss",
-                    backup,
+        with self._get_sqlite_lock():
+            self._read_local()
+
+    def _read_local(self) -> None:
+        self.close()
+        db_path = Path(self._db_file)
+        legacy_json = self._legacy_json_path()
+
+        # Case A: SQLite database file exists (or is a symlink)
+        if db_path.exists() or db_path.is_symlink():
+            if db_path.is_symlink() or any(
+                Path(f"{db_path}{suffix}").is_symlink()
+                for suffix in self._SQLITE_SIDECARS
+            ):
+                self._writes_blocked = True
+                self._write_block_warned = False
+                logger.error(
+                    "Refusing to open symlinked database file %s; blocking writes "
+                    "to prevent data loss",
+                    db_path,
                 )
-            else:
+                return
+
+            try:
+                st = db_path.stat()
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"Database path is not a regular file: {db_path}")
+                with open(db_path, "rb") as handle:
+                    header = handle.read(16)
+            except OSError:
+                self._writes_blocked = True
+                self._write_block_warned = False
                 logger.exception(
                     "Database read failed! Blocked writes to prevent data loss"
                 )
-            return
+                return
 
-        if not self._validate_db_schema(parsed):
-            backup = self._backup_corrupt_file()
-            self._writes_blocked = True
+            if st.st_size == 0 or header != b"SQLite format 3\x00":
+                backup = self._backup_corrupt_file(db_path)
+                self._writes_blocked = True
+                self._write_block_warned = False
+                reason = (
+                    "Database file is empty (0 bytes)"
+                    if st.st_size == 0
+                    else "Database file is not a valid SQLite database"
+                )
+                if backup is not None:
+                    logger.error(
+                        "%s! Saved corrupt copy to %s and blocked writes to "
+                        "prevent data loss",
+                        reason,
+                        backup,
+                    )
+                else:
+                    logger.error(
+                        "%s! Blocked writes to prevent data loss",
+                        reason,
+                    )
+                return
+
+            conn = None
+            try:
+                conn = self._open_sqlite(db_path, create_schema=False)
+                check = conn.execute("PRAGMA quick_check").fetchall()
+                if check != [("ok",)]:
+                    raise ValueError(f"SQLite quick_check failed: {check!r}")
+                table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv'"
+                ).fetchone()
+                if table is None:
+                    raise ValueError("SQLite database is missing required 'kv' table")
+                has_owners_table = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owners'"
+                    ).fetchone()
+                    is not None
+                )
+                parsed: dict[str, dict[str, typing.Any]] = {}
+                saved_cells: dict[tuple[str, str], bytes] = {}
+                table_owners: set[str] = set()
+                saved_owners: set[str] = set()
+                if has_owners_table:
+                    for (owner,) in conn.execute("SELECT owner FROM owners").fetchall():
+                        if not isinstance(owner, str):
+                            raise ValueError(
+                                f"Invalid SQLite owner key type: {type(owner).__name__}"
+                            )
+                        parsed.setdefault(owner, {})
+                        table_owners.add(owner)
+                        saved_owners.add(owner)
+                rows = conn.execute("SELECT owner, key, value FROM kv").fetchall()
+                for owner, key, raw_value in rows:
+                    if not isinstance(owner, str) or not isinstance(key, str):
+                        raise ValueError(
+                            "Invalid SQLite kv key types: "
+                            f"{type(owner).__name__}, {type(key).__name__}"
+                        )
+                    if isinstance(raw_value, memoryview):
+                        raw_bytes = raw_value.tobytes()
+                    elif isinstance(raw_value, (bytes, bytearray)):
+                        raw_bytes = bytes(raw_value)
+                    elif isinstance(raw_value, str):
+                        raw_bytes = raw_value.encode("utf-8")
+                    else:
+                        raise ValueError(
+                            f"Invalid SQLite kv value type: {type(raw_value).__name__}"
+                        )
+                    decoded = orjson.loads(raw_bytes)
+                    parsed.setdefault(owner, {})[key] = decoded
+                    saved_cells[(owner, key)] = raw_bytes
+                    saved_owners.add(owner)
+            except (
+                sqlite3.Error,
+                orjson.JSONDecodeError,
+                UnicodeDecodeError,
+                RecursionError,
+                ValueError,
+                OSError,
+            ) as exc:
+                backup = (
+                    None
+                    if isinstance(exc, OSError)
+                    else self._backup_corrupt_file(db_path)
+                )
+                if conn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.close()
+                self._writes_blocked = True
+                self._write_block_warned = False
+                if backup is not None:
+                    logger.exception(
+                        "Database read failed! Saved corrupt copy to %s and blocked "
+                        "writes to prevent data loss",
+                        backup,
+                    )
+                else:
+                    logger.exception(
+                        "Database read failed! Blocked writes to prevent data loss"
+                    )
+                return
+
+            if not self._validate_db_schema(parsed):
+                backup = self._backup_corrupt_file(db_path)
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+                self._writes_blocked = True
+                self._write_block_warned = False
+                if backup is not None:
+                    logger.error(
+                        "Database schema is invalid! Saved corrupt copy to %s and "
+                        "blocked writes to prevent data loss",
+                        backup,
+                    )
+                else:
+                    logger.error(
+                        "Database schema is invalid! Blocked writes to prevent data loss"
+                    )
+                return
+
+            missing_owners = saved_owners - table_owners
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                if not has_owners_table or missing_owners:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(self._OWNERS_TABLE_SQL)
+                    if missing_owners:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO owners (owner) VALUES (?)",
+                            [(owner,) for owner in sorted(missing_owners)],
+                        )
+                    conn.execute("COMMIT")
+                self._chmod_sqlite_files(db_path)
+            except BaseException as exc:
+                self._abort_transaction(conn)
+                if not isinstance(exc, Exception):
+                    with contextlib.suppress(Exception):
+                        conn.close()
+                    raise
+                backup = self._backup_corrupt_file(db_path)
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+                self._writes_blocked = True
+                self._write_block_warned = False
+                if backup is not None:
+                    logger.exception(
+                        "Database WAL setup failed! Saved corrupt copy to %s and "
+                        "blocked writes to prevent data loss",
+                        backup,
+                    )
+                else:
+                    logger.exception(
+                        "Database WAL setup failed! Blocked writes to prevent data loss"
+                    )
+                return
+
+            self._conn = conn
+            self._wal_chmodded = True
+            self._writes_blocked = False
             self._write_block_warned = False
-            if backup is not None:
-                logger.error(
-                    "Database schema is invalid! Saved corrupt copy to %s and "
-                    "blocked writes to prevent data loss",
-                    backup,
-                )
-            else:
-                logger.error(
-                    "Database schema is invalid! Blocked writes to prevent data loss"
-                )
+            self._update_from_read(parsed)
+            self._saved_cells = saved_cells
+            self._saved_owners = saved_owners
+            self._dirty_keys.clear()
+            self._full_sync_needed = False
+            self._last_saved_data = True
             return
 
+        # Case B: No .db yet, but legacy config-<id>.json exists -> migrate automatically
+        if legacy_json is not None and (
+            legacy_json.exists() or legacy_json.is_symlink()
+        ):
+            if legacy_json.is_symlink():
+                self._writes_blocked = True
+                self._write_block_warned = False
+                logger.error(
+                    "Refusing to migrate symlinked legacy database file %s; "
+                    "blocking writes to prevent data loss",
+                    legacy_json,
+                )
+                return
+
+            bad_symlink = self._has_symlink_path_or_sidecar(db_path)
+            if bad_symlink is not None:
+                self._writes_blocked = True
+                self._write_block_warned = False
+                logger.error(
+                    "Refusing to migrate legacy database with symlinked target/sidecar %s; "
+                    "blocking writes to prevent data loss",
+                    bad_symlink,
+                )
+                return
+
+            try:
+                db = legacy_json.read_text(encoding="utf-8")
+                if re.search(r'"(hikka\.)(\S+\":)', db):
+                    logging.warning("Converting db after update")
+                    db = re.sub(
+                        r"(hikka\.)(\S+\":)", lambda m: "heroku." + m.group(2), db
+                    )
+                if re.search(r'"(legacy\.)(\S+\":)', db):
+                    logging.warning("Converting db after update")
+                    db = re.sub(
+                        r"(legacy\.)(\S+\":)", lambda m: "heroku." + m.group(2), db
+                    )
+                parsed = json.loads(db)
+            except (
+                json.decoder.JSONDecodeError,
+                UnicodeDecodeError,
+                OSError,
+                RecursionError,
+            ) as exc:
+                backup = (
+                    None
+                    if isinstance(exc, OSError)
+                    else self._backup_corrupt_file(legacy_json)
+                )
+                self._writes_blocked = True
+                self._write_block_warned = False
+                if backup is not None:
+                    logger.exception(
+                        "Legacy database read failed! Saved corrupt copy to %s and "
+                        "blocked writes to prevent data loss",
+                        backup,
+                    )
+                else:
+                    logger.exception(
+                        "Legacy database read failed! Blocked writes to prevent data loss"
+                    )
+                return
+
+            if not self._validate_db_schema(parsed):
+                backup = self._backup_corrupt_file(legacy_json)
+                self._writes_blocked = True
+                self._write_block_warned = False
+                if backup is not None:
+                    logger.error(
+                        "Legacy database schema is invalid! Saved corrupt copy to %s "
+                        "and blocked writes to prevent data loss",
+                        backup,
+                    )
+                else:
+                    logger.error(
+                        "Legacy database schema is invalid! Blocked writes to prevent "
+                        "data loss"
+                    )
+                return
+
+            try:
+                saved_cells, saved_owners = self._serialize_snapshot_cells(parsed)
+                self._write_sqlite_cells_atomic(
+                    db_path,
+                    saved_cells,
+                    saved_owners,
+                    open_sqlite=self._open_sqlite,
+                )
+                conn = self._open_sqlite(db_path, create_schema=True)
+            except Exception:
+                self._writes_blocked = True
+                self._write_block_warned = False
+                logger.exception(
+                    "Failed to migrate legacy database %s to SQLite %s; "
+                    "blocking writes to prevent data loss",
+                    legacy_json,
+                    db_path,
+                )
+                return
+
+            self._archive_migrated_json(legacy_json)
+            self._conn = conn
+            self._wal_chmodded = True
+            self._writes_blocked = False
+            self._write_block_warned = False
+            self._update_from_read(parsed)
+            self._saved_cells = saved_cells
+            self._saved_owners = saved_owners
+            self._dirty_keys.clear()
+            self._full_sync_needed = False
+            self._last_saved_data = True
+            logger.info(
+                "Migrated legacy JSON database %s to SQLite %s", legacy_json, db_path
+            )
+            return
+
+        # Case C: Brand-new install (neither .db nor legacy .json exists)
+        logger.debug("Database file not found, creating new one...")
         self._writes_blocked = False
         self._write_block_warned = False
-        self._update_from_read(parsed)
+        self._saved_cells = {}
+        self._saved_owners = set()
+        self._dirty_keys.clear()
+        self._full_sync_needed = False
 
     def _update_from_read(self, items: dict) -> None:
         """Update DB from persisted storage without write-protection checks."""
         register_secrets(items)
         super().update(items)
         self._last_saved_data = None
+        self._full_sync_needed = True
 
     def process_db_autofix(self, db: dict) -> bool:
         if not isinstance(db, dict) or not utils.is_serializable(db):
             return False
 
         for key, value in db.copy().items():
-            if not isinstance(key, (str, int)):
+            if not isinstance(key, (str, int)) or isinstance(key, bool):
                 del db[key]
                 logger.warning(
                     "DbAutoFix: Dropped key %s, because it is not string or int",
@@ -648,7 +1339,7 @@ class Database(dict):
                 continue
 
             for subkey in list(value):
-                if not isinstance(subkey, (str, int)):
+                if not isinstance(subkey, (str, int)) or isinstance(subkey, bool):
                     del db[key][subkey]
                     logger.warning(
                         (
@@ -662,46 +1353,207 @@ class Database(dict):
 
         return True
 
-    def save(self) -> bool:
+    def _serialize_db_cells(
+        self,
+    ) -> tuple[dict[tuple[str, str], bytes], set[str]]:
+        cells: dict[tuple[str, str], bytes] = {}
+        owners: set[str] = set()
+        for owner, section in self.items():
+            if not isinstance(owner, (str, int)) or isinstance(owner, bool):
+                raise TypeError(f"Unsupported owner key type: {type(owner).__name__}")
+            if not isinstance(section, dict):
+                raise TypeError(
+                    f"Unsupported section value type for {owner!r}: {type(section).__name__}"
+                )
+            owner_str = owner if type(owner) is str else str(owner)
+            owners.add(owner_str)
+            for key, value in section.items():
+                if not isinstance(key, (str, int)) or isinstance(key, bool):
+                    raise TypeError(f"Unsupported subkey type: {type(key).__name__}")
+                key_str = key if type(key) is str else str(key)
+                cells[(owner_str, key_str)] = orjson.dumps(
+                    value, option=orjson.OPT_NON_STR_KEYS
+                )
+        return cells, owners
+
+    def _replace_sqlite_atomically(
+        self,
+        db_path: Path,
+        current_cells: dict[tuple[str, str], bytes],
+        current_owners: set[str],
+    ) -> None:
+        """Atomically replace db_path with a fresh SQLite WAL DB and reopen self._conn."""
+        with self._get_sqlite_lock():
+            self.close()
+            self._write_sqlite_cells_atomic(
+                db_path,
+                current_cells,
+                current_owners,
+                open_sqlite=self._open_sqlite,
+            )
+            try:
+                self._conn = self._open_sqlite(db_path, create_schema=True)
+                self._wal_chmodded = True
+            except Exception:
+                logger.warning(
+                    "Database replaced atomically at %s, but eager reopen failed; "
+                    "will reopen lazily on next save",
+                    db_path,
+                    exc_info=True,
+                )
+                self._conn = None
+                self._wal_chmodded = False
+
+    def _save_sqlite_full(
+        self,
+        db_path: Path,
+        *,
+        force: bool = False,
+        atomic_replace: bool = False,
+    ) -> bool:
+        with self._get_sqlite_lock():
+            try:
+                current_cells, current_owners = self._serialize_db_cells()
+            except (TypeError, ValueError):
+                if not self.process_db_autofix(self):
+                    self._restore_revision()
+
+                try:
+                    current_cells, current_owners = self._serialize_db_cells()
+                except (TypeError, ValueError):
+                    self._restore_revision()
+
+            if atomic_replace or self._replace_corrupt_on_save:
+                try:
+                    self._replace_sqlite_atomically(
+                        db_path, current_cells, current_owners
+                    )
+                except Exception:
+                    logger.exception("Database save failed!")
+                    return False
+                self._replace_corrupt_on_save = False
+                self._saved_cells = current_cells
+                self._saved_owners = current_owners
+                self._dirty_keys.clear()
+                self._full_sync_needed = False
+                self._last_saved_data = True
+                self._cancel_save_handle()
+                self._save_scheduled = False
+                return True
+
+            if force:
+                to_upsert = [
+                    (owner, key, blob)
+                    for (owner, key), blob in current_cells.items()
+                ]
+                to_delete: list[tuple[str, str]] = []
+                owners_to_add = [(owner,) for owner in sorted(current_owners)]
+                owners_to_delete: list[tuple[str]] = []
+            else:
+                to_upsert = [
+                    (owner, key, blob)
+                    for (owner, key), blob in current_cells.items()
+                    if self._saved_cells.get((owner, key)) != blob
+                ]
+                to_delete = [
+                    cell_key
+                    for cell_key in self._saved_cells
+                    if cell_key not in current_cells
+                ]
+                owners_to_add = [
+                    (owner,)
+                    for owner in sorted(current_owners - self._saved_owners)
+                ]
+                owners_to_delete = [
+                    (owner,)
+                    for owner in sorted(self._saved_owners - current_owners)
+                ]
+                if (
+                    not to_upsert
+                    and not to_delete
+                    and not owners_to_add
+                    and not owners_to_delete
+                ):
+                    self._dirty_keys.clear()
+                    self._full_sync_needed = False
+                    self._last_saved_data = True
+                    self._cancel_save_handle()
+                    self._save_scheduled = False
+                    return True
+
+            conn = None
+            try:
+                conn = self._ensure_conn()
+                conn.execute("BEGIN IMMEDIATE")
+                if force:
+                    conn.execute("DELETE FROM kv")
+                    conn.execute("DELETE FROM owners")
+                else:
+                    if to_delete:
+                        conn.executemany(
+                            "DELETE FROM kv WHERE owner = ? AND key = ?",
+                            to_delete,
+                        )
+                    if owners_to_delete:
+                        conn.executemany(
+                            "DELETE FROM owners WHERE owner = ?",
+                            owners_to_delete,
+                        )
+                if owners_to_add:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO owners (owner) VALUES (?)",
+                        owners_to_add,
+                    )
+                if to_upsert:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO kv (owner, key, value) VALUES (?, ?, ?)",
+                        to_upsert,
+                    )
+                conn.execute("COMMIT")
+                if not self._wal_chmodded:
+                    self._chmod_sqlite_files(db_path)
+                    self._wal_chmodded = True
+            except BaseException as exc:
+                self._abort_transaction(conn)
+                if not isinstance(exc, Exception):
+                    raise
+                logger.exception("Database save failed!")
+                return False
+
+            self._saved_cells = current_cells
+            self._saved_owners = current_owners
+            self._dirty_keys.clear()
+            self._full_sync_needed = False
+            self._last_saved_data = True
+            self._cancel_save_handle()
+            self._save_scheduled = False
+            return True
+
+    def save(self, *, force: bool = False, _incremental: bool = False) -> bool:
         """Save changed database content, including direct edits to nested values."""
         if self._writes_blocked:
             self._warn_writes_blocked()
             return False
 
-        try:
-            # orjson is ~8x faster than stdlib json on large snapshots and
-            # stringifies non-str keys the same way (OPT_NON_STR_KEYS).
-            # It is also strictly wider on input: values stdlib tolerates but
-            # cannot express (NaN/Infinity) become null; types stdlib rejects
-            # (datetime, uuid, dataclass) are serialized natively instead of
-            # triggering an autofix restore.
-            data = orjson.dumps(self, option=orjson.OPT_NON_STR_KEYS)
-        except (TypeError, ValueError):
-            if not self.process_db_autofix(self):
-                self._restore_revision()
-
+        if self._redis:
             try:
                 data = orjson.dumps(self, option=orjson.OPT_NON_STR_KEYS)
             except (TypeError, ValueError):
-                self._restore_revision()
+                if not self.process_db_autofix(self):
+                    self._restore_revision()
 
-        # Keep serializing here for modules which mutate nested dicts directly,
-        # but avoid rewriting and fsyncing the same snapshot every three seconds.
-        # Redis retains its existing delayed-save behavior.
-        if not self._redis and data == self._last_saved_data:
-            return True
+                try:
+                    data = orjson.dumps(self, option=orjson.OPT_NON_STR_KEYS)
+                except (TypeError, ValueError):
+                    self._restore_revision()
 
-        if self._next_revision_call < time.time():
-            self._revisions += [data]
-            self._next_revision_call = time.time() + 3
+            if self._next_revision_call < time.time():
+                self._revisions += [data]
+                self._next_revision_call = time.time() + 3
 
-        # Two full snapshots (~2×14 MB on a big account) are enough to
-        # recover from one broken revision; the previous five kept
-        # ~70 MB of history alive for no realistic benefit
-        while len(self._revisions) > 2:
-            self._revisions.pop(0)
+            while len(self._revisions) > 2:
+                self._revisions.pop(0)
 
-        if self._redis:
             self._redis_dirty = True
             self._redis_save_seq += 1
             if not self._has_active_saving_task():
@@ -720,30 +1572,146 @@ class Database(dict):
                     self._saving_task = loop.create_task(self._redis_save())
             return True
 
-        try:
-            main._atomic_write_text(self._db_file, data)
-        except Exception:
-            logger.exception("Database save failed!")
-            return False
+        with self._get_sqlite_lock():
+            if self._writes_blocked:
+                self._warn_writes_blocked()
+                return False
 
-        self._last_saved_data = data
-        return True
+            db_path = Path(self._db_file)
+            bad_symlink = self._has_symlink_path_or_sidecar(db_path)
+            if bad_symlink is not None:
+                logger.error("Refusing to save database through symlink %s", bad_symlink)
+                return False
+
+            recreate_atomically = self._replace_corrupt_on_save
+            if not db_path.exists():
+                self.close()
+                force = True
+                recreate_atomically = True
+
+            if self._last_saved_data is None:
+                force = True
+
+            if (
+                _incremental
+                and not force
+                and not self._full_sync_needed
+                and not recreate_atomically
+                and self._dirty_keys
+            ):
+                dirty = list(self._dirty_keys)
+                to_upsert: list[tuple[str, str, bytes]] = []
+                to_delete: list[tuple[str, str]] = []
+                new_owners: list[tuple[str]] = []
+                seen_new_owners: set[str] = set()
+                try:
+                    for owner, key in dirty:
+                        section = dict.get(self, owner)
+                        if isinstance(section, dict) and key in section:
+                            blob = orjson.dumps(
+                                section[key], option=orjson.OPT_NON_STR_KEYS
+                            )
+                            if (
+                                owner not in self._saved_owners
+                                and owner not in seen_new_owners
+                            ):
+                                new_owners.append((owner,))
+                                seen_new_owners.add(owner)
+                            if self._saved_cells.get((owner, key)) != blob:
+                                to_upsert.append((owner, key, blob))
+                        elif (owner, key) in self._saved_cells:
+                            to_delete.append((owner, key))
+                except (TypeError, ValueError):
+                    return self._save_sqlite_full(
+                        db_path, force=force, atomic_replace=recreate_atomically
+                    )
+
+                if new_owners or to_upsert or to_delete:
+                    conn = None
+                    try:
+                        conn = self._ensure_conn()
+                        conn.execute("BEGIN IMMEDIATE")
+                        if new_owners:
+                            conn.executemany(
+                                "INSERT OR IGNORE INTO owners (owner) VALUES (?)",
+                                new_owners,
+                            )
+                        if to_delete:
+                            conn.executemany(
+                                "DELETE FROM kv WHERE owner = ? AND key = ?",
+                                to_delete,
+                            )
+                        if to_upsert:
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO kv (owner, key, value) VALUES (?, ?, ?)",
+                                to_upsert,
+                            )
+                        conn.execute("COMMIT")
+                        if not self._wal_chmodded:
+                            self._chmod_sqlite_files(db_path)
+                            self._wal_chmodded = True
+                    except BaseException as exc:
+                        self._abort_transaction(conn)
+                        if not isinstance(exc, Exception):
+                            raise
+                        logger.exception("Database save failed!")
+                        return False
+
+                    self._saved_owners.update(seen_new_owners)
+                    for owner, key in to_delete:
+                        self._saved_cells.pop((owner, key), None)
+                    for owner, key, blob in to_upsert:
+                        self._saved_cells[(owner, key)] = blob
+
+                self._dirty_keys.difference_update(dirty)
+                self._last_saved_data = True
+                self._cancel_save_handle()
+                self._save_scheduled = False
+                return True
+
+            return self._save_sqlite_full(
+                db_path, force=force, atomic_replace=recreate_atomically
+            )
 
     def _restore_revision(self) -> typing.NoReturn:
         """Restore the last healthy revision of the database"""
-        try:
-            rev = json.loads(self._revisions.pop())
-            while not self.process_db_autofix(rev):
-                rev = json.loads(self._revisions.pop())
-        except IndexError:
+        rev = None
+        if self._revisions:
+            try:
+                candidate = json.loads(self._revisions.pop())
+                while not self.process_db_autofix(candidate):
+                    candidate = json.loads(self._revisions.pop())
+                rev = candidate
+            except IndexError:
+                rev = None
+
+        if rev is None and (
+            self._saved_cells
+            or self._saved_owners
+            or (not self._redis and self._last_saved_data is not None)
+        ):
+            rebuilt: dict[str, dict[str, typing.Any]] = {
+                owner: {} for owner in self._saved_owners
+            }
+            try:
+                for (owner, key), blob in self._saved_cells.items():
+                    rebuilt.setdefault(owner, {})[key] = orjson.loads(blob)
+            except Exception:
+                rebuilt = None
+            if rebuilt is not None and self.process_db_autofix(rebuilt):
+                rev = rebuilt
+
+        if rev is None:
             raise RuntimeError(
                 "Can't find revision to restore broken database from "
                 "database is most likely broken and will lead to problems, "
                 "so its save is forbidden."
             )
 
-        self.clear()
-        self.update(**rev)
+        super().clear()
+        super().update(rev)
+        self._dirty_keys.clear()
+        self._full_sync_needed = bool(self._redis)
 
         raise RuntimeError(
             "Rewriting database to the last revision because new one destructed it"
@@ -762,7 +1730,7 @@ class Database(dict):
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return self.save()
+            return self.save(_incremental=True)
 
         if not self._save_scheduled:
             self._save_scheduled = True
@@ -776,7 +1744,7 @@ class Database(dict):
         if self._writes_blocked:
             return
         try:
-            self.save()
+            self.save(_incremental=True)
         except Exception:
             logger.exception("Deferred database save failed")
 
@@ -787,11 +1755,19 @@ class Database(dict):
         if self._writes_blocked:
             self._save_scheduled = False
             self._cancel_saving_task()
+            self.close()
             return
 
         if not self._redis:
-            if self._save_scheduled or hasattr(self, "_db_file"):
-                self._flush()
+            with self._get_sqlite_lock():
+                if self._writes_blocked:
+                    self._save_scheduled = False
+                    self.close()
+                    return
+                if self._save_scheduled or hasattr(self, "_db_file"):
+                    self._full_sync_needed = True
+                    self._flush()
+                self.close()
             return
 
         if self._save_scheduled:
@@ -958,7 +1934,12 @@ class Database(dict):
                 "JSON-serializable value which will cause errors"
             )
 
-        super().setdefault(owner, {})[key] = value
+        with self._get_sqlite_lock():
+            super().setdefault(owner, {})[key] = value
+            if type(owner) is str and type(key) is str:
+                self._dirty_keys.add((owner, key))
+            else:
+                self._full_sync_needed = True
         register_secret_if_named(key, value)
         return self._schedule_save()
 
@@ -978,10 +1959,40 @@ class Database(dict):
             )
 
         super().__setitem__(owner, value)
+        self._full_sync_needed = True
+
+    def __delitem__(self, owner: str) -> None:
+        super().__delitem__(owner)
+        self._full_sync_needed = True
+
+    def pop(self, *args):
+        result = super().pop(*args)
+        self._full_sync_needed = True
+        return result
+
+    def popitem(self):
+        result = super().popitem()
+        self._full_sync_needed = True
+        return result
+
+    def clear(self) -> None:
+        super().clear()
+        self._dirty_keys.clear()
+        self._full_sync_needed = True
 
     def update(self, *args, **kwargs) -> None:
         items = dict(*args, **kwargs)
-        return super().update(items)
+        super().update(items)
+        self._full_sync_needed = True
+
+    def __ior__(self, other):
+        result = super().__ior__(other)
+        self._full_sync_needed = True
+        return result
+
+    def setdefault(self, owner, default=None):
+        self._full_sync_needed = True
+        return super().setdefault(owner, default)
 
     def pointer(
         self,

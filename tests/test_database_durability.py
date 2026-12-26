@@ -10,7 +10,9 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -94,6 +96,8 @@ def make_database_factory(extra_namespace=None):
         "orjson": orjson,
         "os": os,
         "re": re,
+        "sqlite3": sqlite3,
+        "stat": stat,
         "threading": threading,
         "time": time,
         "Path": Path,
@@ -115,6 +119,27 @@ def make_database_factory(extra_namespace=None):
     return database_cls, namespace, logger
 
 
+def read_sqlite_kv(path: Path) -> dict:
+    conn = sqlite3.connect(str(path))
+    try:
+        result: dict = {}
+        has_owners = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owners'"
+            ).fetchone()
+            is not None
+        )
+        if has_owners:
+            for (owner,) in conn.execute("SELECT owner FROM owners").fetchall():
+                result.setdefault(owner, {})
+        rows = conn.execute("SELECT owner, key, value FROM kv").fetchall()
+    finally:
+        conn.close()
+    for owner, key, raw_value in rows:
+        result.setdefault(owner, {})[key] = orjson.loads(raw_value)
+    return result
+
+
 class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="ratko-db-durability-"))
@@ -123,23 +148,43 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
 
     def make_db(self, tg_id=42):
         db = self.db_cls(SimpleNamespace(tg_id=tg_id))
-        db._db_file = self.tmpdir / f"config-{tg_id}.json"
+        db._db_file = self.tmpdir / f"config-{tg_id}.db"
+        self.addCleanup(db.close)
         return db
 
-    async def test_corrupt_local_json_backs_up_with_0600_and_blocks_writes(self):
+    async def test_corrupt_local_db_backs_up_with_sidecars_and_0600_and_blocks_writes(self):
         db = self.make_db()
-        original = b"{bad json"
+        original = b"{not a valid sqlite database"
+        wal_bytes = b"fake-wal-content"
+        shm_bytes = b"fake-shm-content"
         db._db_file.write_bytes(original)
+        Path(f"{db._db_file}-wal").write_bytes(wal_bytes)
+        Path(f"{db._db_file}-shm").write_bytes(shm_bytes)
 
         db.read()
 
         self.assertEqual(dict(db), {})
         self.assertTrue(db._writes_blocked)
+        self.assertIsNone(db._conn)
 
-        backups = sorted(self.tmpdir.glob("config-42.json.corrupt-*"))
+        backups = sorted(
+            p
+            for p in self.tmpdir.glob("config-42.db.corrupt-*")
+            if not p.name.endswith(("-wal", "-shm", "-journal"))
+        )
         self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_bytes(), original)
-        self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+        backup = backups[0]
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+
+        wal_backup = Path(f"{backup}-wal")
+        shm_backup = Path(f"{backup}-shm")
+        self.assertTrue(wal_backup.exists())
+        self.assertTrue(shm_backup.exists())
+        self.assertEqual(wal_backup.read_bytes(), wal_bytes)
+        self.assertEqual(shm_backup.read_bytes(), shm_bytes)
+        self.assertEqual(stat.S_IMODE(wal_backup.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(shm_backup.stat().st_mode), 0o600)
 
         # Both debounced set() (inside running loop), direct save(), and exit flush refuse writes
         self.assertFalse(db.set("Mod", "key", "value"))
@@ -151,7 +196,23 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(db._writes_blocked)
         self.logger.warning.assert_called_once()
 
-    def test_corrupt_local_json_blocks_sync_set_without_event_loop(self):
+    def test_zero_byte_local_db_backs_up_and_blocks_writes(self):
+        db = self.make_db()
+        db._db_file.write_bytes(b"")
+
+        db.read()
+
+        self.assertEqual(dict(db), {})
+        self.assertTrue(db._writes_blocked)
+        self.assertIsNone(db._conn)
+        backups = sorted(self.tmpdir.glob("config-42.db.corrupt-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), b"")
+        self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+        self.assertFalse(db.save())
+        self.assertEqual(db._db_file.read_bytes(), b"")
+
+    def test_corrupt_local_db_blocks_sync_set_without_event_loop(self):
         db = self.make_db()
         original = b"{broken"
         db._db_file.write_bytes(original)
@@ -165,21 +226,83 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db._db_file.read_bytes(), original)
         self.logger.warning.assert_called_once()
 
-    def test_invalid_utf8_local_file_backs_up_raw_bytes_and_blocks_writes(self):
+    def test_sqlite_db_missing_kv_table_backs_up_and_blocks_writes(self):
         db = self.make_db()
-        raw = b"\xff\xfe{not utf8"
-        db._db_file.write_bytes(raw)
+        conn = sqlite3.connect(str(db._db_file))
+        try:
+            conn.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+            conn.execute("INSERT INTO other VALUES (1)")
+            conn.commit()
+        finally:
+            conn.close()
+        original = db._db_file.read_bytes()
 
         db.read()
 
         self.assertEqual(dict(db), {})
         self.assertTrue(db._writes_blocked)
-        backups = sorted(self.tmpdir.glob("config-42.json.corrupt-*"))
+        self.assertIsNone(db._conn)
+        backups = sorted(self.tmpdir.glob("config-42.db.corrupt-*"))
         self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_bytes(), raw)
+        self.assertEqual(backups[0].read_bytes(), original)
         self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
         self.assertFalse(db.save())
-        self.assertEqual(db._db_file.read_bytes(), raw)
+        self.assertEqual(db._db_file.read_bytes(), original)
+
+    def test_corrupt_kv_cell_payload_in_sqlite_db_backs_up_and_blocks_writes(self):
+        db = self.make_db()
+        self.db_cls.write_sqlite_snapshot(db._db_file, {"GoodMod": {"ok": True}})
+        conn = sqlite3.connect(str(db._db_file))
+        try:
+            conn.execute(
+                "INSERT INTO kv (owner, key, value) VALUES (?, ?, ?)",
+                ("BadMod", "broken", b"\xff\xfe{not json"),
+            )
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+        original = db._db_file.read_bytes()
+
+        db.read()
+
+        self.assertEqual(dict(db), {})
+        self.assertTrue(db._writes_blocked)
+        self.assertIsNone(db._conn)
+        backups = sorted(
+            p
+            for p in self.tmpdir.glob("config-42.db.corrupt-*")
+            if not p.name.endswith(("-wal", "-shm", "-journal"))
+        )
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), original)
+        self.assertFalse(db.save())
+
+    def test_sqlite_quick_check_failure_backs_up_and_blocks_writes(self):
+        db = self.make_db()
+        self.db_cls.write_sqlite_snapshot(
+            db._db_file,
+            {"Mod": {f"k{i}": "x" * 200 for i in range(40)}},
+        )
+        raw = bytearray(db._db_file.read_bytes())
+        # Corrupt bytes inside the last B-tree page while keeping the SQLite header intact
+        self.assertGreater(len(raw), 4096)
+        raw[-256:-64] = b"\xff" * 192
+        db._db_file.write_bytes(bytes(raw))
+
+        db.read()
+
+        self.assertEqual(dict(db), {})
+        self.assertTrue(db._writes_blocked)
+        self.assertIsNone(db._conn)
+        backups = sorted(
+            p
+            for p in self.tmpdir.glob("config-42.db.corrupt-*")
+            if not p.name.endswith(("-wal", "-shm", "-journal"))
+        )
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), bytes(raw))
+        self.assertFalse(db.save())
 
     def test_repeated_corrupt_reads_do_not_clobber_existing_backups(self):
         fixed_time = SimpleNamespace(
@@ -189,17 +312,17 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
         db_cls, _, _ = make_database_factory({"time": fixed_time})
 
         db1 = db_cls(SimpleNamespace(tg_id=42))
-        db1._db_file = self.tmpdir / "config-42.json"
+        db1._db_file = self.tmpdir / "config-42.db"
         db1._db_file.write_bytes(b"{first")
         db1.read()
 
         db2 = db_cls(SimpleNamespace(tg_id=42))
-        db2._db_file = self.tmpdir / "config-42.json"
+        db2._db_file = self.tmpdir / "config-42.db"
         db2._db_file.write_bytes(b"{second")
         db2.read()
 
-        first_backup = self.tmpdir / "config-42.json.corrupt-20261225-120000"
-        second_backup = self.tmpdir / "config-42.json.corrupt-20261225-120000-1"
+        first_backup = self.tmpdir / "config-42.db.corrupt-20261225-120000"
+        second_backup = self.tmpdir / "config-42.db.corrupt-20261225-120000-1"
         self.assertTrue(first_backup.exists())
         self.assertTrue(second_backup.exists())
         self.assertEqual(first_backup.read_bytes(), b"{first")
@@ -207,7 +330,7 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
 
     def test_unreadable_local_path_blocks_writes_without_crashing(self):
         db = self.make_db()
-        # A directory triggers IsADirectoryError (OSError) even under root
+        # A directory triggers OSError even under root
         db._db_file.mkdir()
 
         db.read()
@@ -215,13 +338,13 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dict(db), {})
         self.assertTrue(db._writes_blocked)
         self.assertFalse(db.save())
-        self.assertEqual(list(self.tmpdir.glob("config-42.json.corrupt-*")), [])
+        self.assertEqual(list(self.tmpdir.glob("config-42.db.corrupt-*")), [])
         # Single exception log (no redundant second traceback from _backup_corrupt_file)
         self.logger.exception.assert_called_once()
 
-    def test_backup_corrupt_file_refuses_symlink_source(self):
+    def test_symlink_local_db_and_sidecar_refuse_open_and_block_writes(self):
         db = self.make_db()
-        target = self.tmpdir / "outside-secret.json"
+        target = self.tmpdir / "outside-secret.db"
         target.write_bytes(b"{not valid")
         db._db_file.symlink_to(target)
 
@@ -229,34 +352,31 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(dict(db), {})
         self.assertTrue(db._writes_blocked)
-        self.assertEqual(list(self.tmpdir.glob("config-42.json.corrupt-*")), [])
+        self.assertEqual(list(self.tmpdir.glob("config-42.db.corrupt-*")), [])
         self.assertFalse(db.save())
         self.assertEqual(target.read_bytes(), b"{not valid")
 
+        # Also refuse symlinked -wal sidecar
+        db2 = self.make_db(tg_id=43)
+        self.db_cls.write_sqlite_snapshot(db2._db_file, {"Mod": {"k": "v"}})
+        outside_wal = self.tmpdir / "outside-wal"
+        outside_wal.write_bytes(b"secret")
+        Path(f"{db2._db_file}-wal").symlink_to(outside_wal)
+
+        db2.read()
+        self.assertEqual(dict(db2), {})
+        self.assertTrue(db2._writes_blocked)
+        self.assertFalse(db2.save())
+
     def test_backup_corrupt_file_unlinks_partial_file_on_write_or_fsync_error(self):
         db = self.make_db()
-        db._db_file.write_bytes(b"{bad json")
+        db._db_file.write_bytes(b"{bad db")
 
         with patch.object(self.ns["os"], "fsync", side_effect=OSError("disk full")):
             backup = db._backup_corrupt_file()
 
         self.assertIsNone(backup)
-        self.assertEqual(list(self.tmpdir.glob("config-42.json.corrupt-*")), [])
-
-    def test_deeply_nested_local_json_recursion_error_blocks_writes_and_backs_up(self):
-        db = self.make_db()
-        depth = sys.getrecursionlimit() + 200
-        payload = (b"[" * depth) + (b"]" * depth)
-        db._db_file.write_bytes(payload)
-
-        db.read()
-
-        self.assertEqual(dict(db), {})
-        self.assertTrue(db._writes_blocked)
-        backups = sorted(self.tmpdir.glob("config-42.json.corrupt-*"))
-        self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_bytes(), payload)
-        self.assertFalse(db.save())
+        self.assertEqual(list(self.tmpdir.glob("config-42.db.corrupt-*")), [])
 
     def test_missing_local_file_starts_clean_and_allows_writes(self):
         db = self.make_db()
@@ -268,43 +388,14 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(db._writes_blocked)
         self.assertTrue(db.set("Mod", "key", "value"))
         self.assertTrue(db.save())
-        self.assertEqual(
-            json.loads(db._db_file.read_text(encoding="utf-8")),
-            {"Mod": {"key": "value"}},
-        )
-        self.assertEqual(list(self.tmpdir.glob("config-42.json.corrupt-*")), [])
+        self.assertEqual(read_sqlite_kv(db._db_file), {"Mod": {"key": "value"}})
+        self.assertEqual(stat.S_IMODE(db._db_file.stat().st_mode), 0o600)
+        self.assertEqual(list(self.tmpdir.glob("config-42.db.corrupt-*")), [])
 
-    def test_invalid_local_schema_backs_up_and_blocks_without_partial_load(self):
-        payloads = [
-            ("root_list", b"[]"),
-            ("root_string", b'"x"'),
-            ("root_int", b"123"),
-            ("root_null", b"null"),
-            ("section_list", b'{"BadMod": [1, 2]}'),
-            ("section_string_with_valid_sibling", b'{"GoodMod": {"a": 1}, "BadMod": "oops"}'),
-            ("section_null", b'{"BadMod": null}'),
-        ]
-        for idx, (label, payload) in enumerate(payloads, start=100):
-            with self.subTest(case=label):
-                db = self.make_db(tg_id=idx)
-                db._db_file.write_bytes(payload)
-
-                db.read()
-
-                self.assertEqual(dict(db), {})
-                self.assertTrue(db._writes_blocked)
-                backups = sorted(self.tmpdir.glob(f"config-{idx}.json.corrupt-*"))
-                self.assertEqual(len(backups), 1)
-                self.assertEqual(backups[0].read_bytes(), payload)
-                self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
-                self.assertFalse(db.save())
-                db._flush_pending()
-                self.assertEqual(db._db_file.read_bytes(), payload)
-
-    def test_valid_local_schema_loads_and_saves_normally(self):
+    def test_valid_local_db_loads_and_saves_normally(self):
         db = self.make_db()
-        valid = {"ModA": {"num": 1, "arr": [1, 2], "nested": {"x": True}}, "ModB": {}}
-        db._db_file.write_text(json.dumps(valid), encoding="utf-8")
+        valid = {"ModA": {"num": 1, "arr": [1, 2], "nested": {"x": True}}}
+        self.db_cls.write_sqlite_snapshot(db._db_file, valid)
 
         db.read()
 
@@ -312,10 +403,7 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dict(db), valid)
         self.assertTrue(db.set("ModA", "num", 2))
         self.assertTrue(db.save())
-        self.assertEqual(
-            json.loads(db._db_file.read_text(encoding="utf-8"))["ModA"]["num"],
-            2,
-        )
+        self.assertEqual(read_sqlite_kv(db._db_file)["ModA"]["num"], 2)
 
     def test_validate_db_schema_rejects_non_str_keys_and_non_dict_sections(self):
         validate = self.db_cls._validate_db_schema
@@ -340,9 +428,612 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(db._writes_blocked)
         self.assertTrue(db.save())
         self.assertEqual(
-            json.loads(db._db_file.read_text(encoding="utf-8")),
+            read_sqlite_kv(db._db_file),
             {"RestoredMod": {"ok": True}},
         )
+
+    def test_legacy_json_auto_migrates_to_sqlite_and_preserves_migrated_file(self):
+        db = self.make_db()
+        legacy = self.tmpdir / "config-42.json"
+        payload = {
+            "ModA": {"num": 1, "arr": [1, 2], "nested": {"x": True}},
+            "ModB": {"flag": False},
+        }
+        legacy.write_text(json.dumps(payload), encoding="utf-8")
+
+        db.read()
+
+        self.assertFalse(db._writes_blocked)
+        self.assertEqual(dict(db), payload)
+        self.assertTrue(db._db_file.exists())
+        self.assertEqual(stat.S_IMODE(db._db_file.stat().st_mode), 0o600)
+        self.assertEqual(read_sqlite_kv(db._db_file), payload)
+
+        # Legacy JSON renamed to .migrated with 0o600 and untouched original contents
+        self.assertFalse(legacy.exists())
+        migrated = self.tmpdir / "config-42.json.migrated"
+        self.assertTrue(migrated.exists())
+        self.assertEqual(json.loads(migrated.read_text(encoding="utf-8")), payload)
+        self.assertEqual(stat.S_IMODE(migrated.stat().st_mode), 0o600)
+
+        # Subsequent writes persist to SQLite cleanly
+        self.assertTrue(db.set("ModA", "num", 99))
+        self.assertTrue(db.save())
+        self.assertEqual(read_sqlite_kv(db._db_file)["ModA"]["num"], 99)
+
+    def test_legacy_json_migration_does_not_clobber_existing_migrated_sibling(self):
+        db = self.make_db()
+        legacy = self.tmpdir / "config-42.json"
+        existing_migrated = self.tmpdir / "config-42.json.migrated"
+        existing_migrated.write_text('{"Old": {"k": 1}}', encoding="utf-8")
+        legacy.write_text('{"New": {"k": 2}}', encoding="utf-8")
+
+        db.read()
+
+        self.assertFalse(db._writes_blocked)
+        self.assertEqual(dict(db), {"New": {"k": 2}})
+        self.assertEqual(existing_migrated.read_text(encoding="utf-8"), '{"Old": {"k": 1}}')
+        extra_migrated = sorted(self.tmpdir.glob("config-42.json.migrated-*"))
+        self.assertEqual(len(extra_migrated), 1)
+        self.assertEqual(json.loads(extra_migrated[0].read_text(encoding="utf-8")), {"New": {"k": 2}})
+
+    def test_legacy_json_migration_converts_hikka_and_legacy_prefixes(self):
+        db = self.make_db()
+        legacy = self.tmpdir / "config-42.json"
+        legacy.write_text(
+            '{"hikka.main": {"prefix": "."}, "legacy.inline": {"enabled": true}}',
+            encoding="utf-8",
+        )
+
+        db.read()
+
+        expected = {
+            "heroku.main": {"prefix": "."},
+            "heroku.inline": {"enabled": True},
+        }
+        self.assertFalse(db._writes_blocked)
+        self.assertEqual(dict(db), expected)
+        self.assertEqual(read_sqlite_kv(db._db_file), expected)
+
+    def test_corrupt_or_invalid_legacy_json_fails_closed_without_creating_db(self):
+        depth = sys.getrecursionlimit() + 200
+        cases = [
+            ("corrupt_json", b"{bad json"),
+            ("invalid_utf8", b"\xff\xfe{not utf8"),
+            ("recursion_error", (b"[" * depth) + (b"]" * depth)),
+            ("root_list", b"[]"),
+            ("root_string", b'"x"'),
+            ("root_int", b"123"),
+            ("root_null", b"null"),
+            ("section_list", b'{"BadMod": [1, 2]}'),
+            ("section_string_with_valid_sibling", b'{"GoodMod": {"a": 1}, "BadMod": "oops"}'),
+            ("section_null", b'{"BadMod": null}'),
+        ]
+        for idx, (label, payload) in enumerate(cases, start=100):
+            with self.subTest(case=label):
+                db = self.make_db(tg_id=idx)
+                legacy = self.tmpdir / f"config-{idx}.json"
+                legacy.write_bytes(payload)
+
+                db.read()
+
+                self.assertEqual(dict(db), {})
+                self.assertTrue(db._writes_blocked)
+                self.assertFalse(db._db_file.exists())
+                backups = sorted(self.tmpdir.glob(f"config-{idx}.json.corrupt-*"))
+                self.assertEqual(len(backups), 1)
+                self.assertEqual(backups[0].read_bytes(), payload)
+                self.assertEqual(stat.S_IMODE(backups[0].stat().st_mode), 0o600)
+                self.assertFalse(db.save())
+                db._flush_pending()
+                self.assertFalse(db._db_file.exists())
+                self.assertEqual(legacy.read_bytes(), payload)
+
+    def test_symlink_legacy_json_refuses_migration_without_creating_db(self):
+        db = self.make_db()
+        target = self.tmpdir / "outside.json"
+        target.write_text('{"Mod": {"k": "v"}}', encoding="utf-8")
+        legacy = self.tmpdir / "config-42.json"
+        legacy.symlink_to(target)
+
+        db.read()
+
+        self.assertEqual(dict(db), {})
+        self.assertTrue(db._writes_blocked)
+        self.assertFalse(db._db_file.exists())
+        self.assertEqual(list(self.tmpdir.glob("config-42.json.corrupt-*")), [])
+        self.assertFalse(db.save())
+
+    def test_write_sqlite_snapshot_refuses_symlink_and_cleans_up_on_error(self):
+        target = self.tmpdir / "outside.db"
+        target.write_bytes(b"keep")
+        sym = self.tmpdir / "link.db"
+        sym.symlink_to(target)
+
+        with self.assertRaises(ValueError):
+            self.db_cls.write_sqlite_snapshot(sym, {"Mod": {"k": "v"}})
+        self.assertEqual(target.read_bytes(), b"keep")
+
+        # Partial temp files cleaned up if commit/checkpoint fails, leaving target untouched
+        dest = self.tmpdir / "partial.db"
+        real_open = self.db_cls._open_sqlite
+
+        def failing_open(path, *, create_schema=True):
+            conn = real_open(path, create_schema=create_schema)
+
+            class BrokenConn:
+                @property
+                def in_transaction(self):
+                    return conn.in_transaction
+
+                def execute(self, sql, *args):
+                    if sql == "COMMIT":
+                        raise sqlite3.OperationalError("disk full")
+                    return conn.execute(sql, *args)
+
+                def executemany(self, sql, seq):
+                    return conn.executemany(sql, seq)
+
+                def close(self):
+                    return conn.close()
+
+            return BrokenConn()
+
+        with patch.object(self.db_cls, "_open_sqlite", side_effect=failing_open):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.db_cls.write_sqlite_snapshot(dest, {"Mod": {"k": "v"}})
+
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            self.assertFalse(Path(f"{dest}{suffix}").exists())
+        self.assertEqual(list(self.tmpdir.glob(".partial.db*.tmp*")), [])
+
+    def test_write_sqlite_snapshot_cleans_stale_sidecars_and_refuses_symlinked_sidecar(self):
+        dest = self.tmpdir / "replace.db"
+        self.db_cls.write_sqlite_snapshot(dest, {"Old": {"k": 1}})
+        stale_wal = Path(f"{dest}-wal")
+        stale_shm = Path(f"{dest}-shm")
+        stale_wal.write_bytes(b"stale-wal")
+        stale_shm.write_bytes(b"stale-shm")
+
+        self.db_cls.write_sqlite_snapshot(dest, {"New": {"k": 2}})
+        self.assertEqual(read_sqlite_kv(dest), {"New": {"k": 2}})
+        self.assertFalse(stale_wal.exists())
+        self.assertFalse(stale_shm.exists())
+
+        # Symlinked sidecar must fail closed without unlinking symlink or touching target
+        outside = self.tmpdir / "outside-wal"
+        outside.write_bytes(b"keep-me")
+        stale_wal.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            self.db_cls.write_sqlite_snapshot(dest, {"Blocked": {"k": 3}})
+        self.assertTrue(stale_wal.is_symlink())
+        self.assertEqual(outside.read_bytes(), b"keep-me")
+        stale_wal.unlink()
+        self.assertEqual(read_sqlite_kv(dest), {"New": {"k": 2}})
+
+    def test_write_sqlite_snapshot_rejects_incomplete_wal_checkpoint(self):
+        dest = self.tmpdir / "ckpt-fail.db"
+        real_open = self.db_cls._open_sqlite
+
+        def busy_checkpoint_open(path, *, create_schema=True):
+            conn = real_open(path, create_schema=create_schema)
+
+            class BusyCheckpointConn:
+                @property
+                def in_transaction(self):
+                    return conn.in_transaction
+
+                def execute(self, sql, *args):
+                    if sql == "PRAGMA wal_checkpoint(TRUNCATE)":
+                        return SimpleNamespace(fetchone=lambda: (1, 5, 2))
+                    return conn.execute(sql, *args)
+
+                def executemany(self, sql, seq):
+                    return conn.executemany(sql, seq)
+
+                def close(self):
+                    return conn.close()
+
+            return BusyCheckpointConn()
+
+        with patch.object(self.db_cls, "_open_sqlite", side_effect=busy_checkpoint_open):
+            with self.assertRaises(RuntimeError):
+                self.db_cls.write_sqlite_snapshot(dest, {"Mod": {"k": "v"}})
+
+        self.assertFalse(dest.exists())
+        self.assertEqual(list(self.tmpdir.glob(".ckpt-fail.db*.tmp*")), [])
+
+    def test_mid_migration_failure_before_replace_leaves_no_db_and_preserves_json(self):
+        db = self.make_db()
+        legacy = self.tmpdir / "config-42.json"
+        payload = {"Mod": {"k": "precious"}}
+        legacy.write_text(json.dumps(payload), encoding="utf-8")
+
+        with patch.object(self.ns["os"], "replace", side_effect=OSError("simulated crash")):
+            db.read()
+
+        self.assertTrue(db._writes_blocked)
+        self.assertEqual(dict(db), {})
+        self.assertFalse(db._db_file.exists())
+        self.assertEqual(list(self.tmpdir.glob(".config-42.db*.tmp*")), [])
+        self.assertTrue(legacy.exists())
+        self.assertEqual(json.loads(legacy.read_text(encoding="utf-8")), payload)
+
+    def test_legacy_migration_refuses_symlinked_target_sidecar_without_unlinking(self):
+        db = self.make_db()
+        legacy = self.tmpdir / "config-42.json"
+        legacy.write_text('{"Mod": {"k": "v"}}', encoding="utf-8")
+        outside = self.tmpdir / "outside-target"
+        outside.write_bytes(b"untouched")
+        sidecar_link = Path(f"{db._db_file}-wal")
+        sidecar_link.symlink_to(outside)
+
+        db.read()
+
+        self.assertTrue(db._writes_blocked)
+        self.assertEqual(dict(db), {})
+        self.assertFalse(db._db_file.exists())
+        self.assertTrue(sidecar_link.is_symlink())
+        self.assertEqual(outside.read_bytes(), b"untouched")
+        self.assertTrue(legacy.exists())
+
+    def test_empty_owner_sections_round_trip_losslessly_and_delete_cleanly(self):
+        db = self.make_db()
+        initial = {"ModA": {"num": 1}, "EmptyMod": {}}
+        db.update(copy.deepcopy(initial))
+        self.assertTrue(db.save())
+        db.close()
+
+        reloaded = self.make_db()
+        reloaded.read()
+        self.assertFalse(reloaded._writes_blocked)
+        self.assertEqual(dict(reloaded), initial)
+
+        del reloaded["EmptyMod"]
+        self.assertTrue(reloaded.save())
+        reloaded.close()
+
+        reloaded2 = self.make_db()
+        reloaded2.read()
+        self.assertEqual(dict(reloaded2), {"ModA": {"num": 1}})
+
+    def test_legacy_kv_only_sqlite_db_without_owners_table_loads_and_upgrades(self):
+        db = self.make_db()
+        conn = sqlite3.connect(str(db._db_file))
+        try:
+            conn.execute(
+                "CREATE TABLE kv (owner TEXT NOT NULL, key TEXT NOT NULL, "
+                "value BLOB NOT NULL, PRIMARY KEY (owner, key)) WITHOUT ROWID"
+            )
+            conn.execute(
+                "INSERT INTO kv VALUES (?, ?, ?)",
+                ("OldMod", "a", orjson.dumps(1)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        db.read()
+        self.assertFalse(db._writes_blocked)
+        self.assertEqual(dict(db), {"OldMod": {"a": 1}})
+        self.assertTrue(db.set("NewMod", "b", 2))
+        self.assertTrue(db.save(_incremental=True))
+        self.assertEqual(
+            read_sqlite_kv(db._db_file),
+            {"OldMod": {"a": 1}, "NewMod": {"b": 2}},
+        )
+
+    def test_external_db_deletion_with_orphan_wal_recovers_cleanly_on_save(self):
+        db = self.make_db()
+        db.update({"Mod": {"k": "v"}})
+        self.assertTrue(db.save())
+
+        db._db_file.unlink()
+        orphan_wal = Path(f"{db._db_file}-wal")
+        orphan_wal.write_bytes(b"corrupt-orphan-wal")
+
+        self.assertTrue(db.save())
+        self.assertTrue(db._db_file.exists())
+        self.assertEqual(read_sqlite_kv(db._db_file), {"Mod": {"k": "v"}})
+
+    def test_bool_keys_are_rejected_and_autofixed(self):
+        db = self.make_db()
+        db.update({"Valid": {"ok": 1, True: "bad"}, False: {"nope": 2}})
+        self.assertTrue(db.save())
+        self.assertEqual(dict(db), {"Valid": {"ok": 1}})
+        self.assertEqual(read_sqlite_kv(db._db_file), {"Valid": {"ok": 1}})
+
+    def test_gitignore_matches_sqlite_temp_files(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        for sample in (
+            ".config-42.db.recovery-1-2.tmp",
+            ".config-42.db.123-456-789-0.tmp-wal",
+            "config-42.db.corrupt-20261226-000000",
+            "config-42.json.migrated",
+        ):
+            with self.subTest(sample=sample):
+                proc = subprocess.run(
+                    ["git", "check-ignore", "-q", sample],
+                    cwd=repo_root,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0)
+
+    def test_cross_thread_save_and_flush_succeed_in_both_directions(self):
+        # Direction 1: worker thread opens _conn first, main thread writes/saves/flushes
+        db1 = self.make_db(tg_id=101)
+        errors = []
+        results = []
+
+        def worker_first():
+            try:
+                results.append(db1.set("WorkerMod", "from_worker", 1))
+                results.append(db1.save())
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=worker_first)
+        t1.start()
+        t1.join(timeout=5)
+        self.assertFalse(t1.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(results, [True, True])
+        self.assertIsNotNone(db1._conn)
+
+        self.assertTrue(db1.set("MainMod", "from_main", 2))
+        db1["MainMod"]["extra"] = 3
+        self.assertTrue(db1.save())
+        db1._flush_pending()
+        self.assertIsNone(db1._conn)
+
+        reloaded1 = self.make_db(tg_id=101)
+        reloaded1.read()
+        self.assertFalse(reloaded1._writes_blocked)
+        self.assertEqual(
+            dict(reloaded1),
+            {
+                "WorkerMod": {"from_worker": 1},
+                "MainMod": {"from_main": 2, "extra": 3},
+            },
+        )
+
+        # Direction 2: main thread opens _conn first, worker thread writes/saves
+        db2 = self.make_db(tg_id=102)
+        self.assertTrue(db2.set("MainInit", "v", 10))
+        self.assertTrue(db2.save())
+        self.assertIsNotNone(db2._conn)
+
+        errors2 = []
+        results2 = []
+
+        def worker_second():
+            try:
+                results2.append(db2.set("WorkerAfter", "v", 20))
+                results2.append(db2.set("MainInit", "v", 11))
+                results2.append(db2.save())
+            except BaseException as exc:
+                errors2.append(exc)
+
+        t2 = threading.Thread(target=worker_second)
+        t2.start()
+        t2.join(timeout=5)
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(errors2, [])
+        self.assertEqual(results2, [True, True, True])
+
+        db2._flush_pending()
+        self.assertIsNone(db2._conn)
+
+        reloaded2 = self.make_db(tg_id=102)
+        reloaded2.read()
+        self.assertFalse(reloaded2._writes_blocked)
+        self.assertEqual(
+            dict(reloaded2),
+            {"MainInit": {"v": 11}, "WorkerAfter": {"v": 20}},
+        )
+
+        # Bare Database.__new__ instance (without __init__) still safely initializes _sqlite_lock lazily
+        bare = self.db_cls.__new__(self.db_cls)
+        bare._conn = None
+        bare.close()
+        self.assertIsNotNone(getattr(bare, "_sqlite_lock", None))
+
+    def test_write_sqlite_cells_atomic_cleans_tmp_when_conn_closed_before_error(self):
+        dest = self.tmpdir / "closed-on-error.db"
+        real_open = self.db_cls._open_sqlite
+
+        def closing_open(path, *, create_schema=True):
+            conn = real_open(path, create_schema=create_schema)
+
+            class ClosedMidFlightConn:
+                @property
+                def in_transaction(self):
+                    return conn.in_transaction
+
+                def execute(self, sql, *args):
+                    if sql == "COMMIT":
+                        conn.close()
+                        raise sqlite3.OperationalError("connection lost on commit")
+                    return conn.execute(sql, *args)
+
+                def executemany(self, sql, seq):
+                    return conn.executemany(sql, seq)
+
+                def close(self):
+                    return conn.close()
+
+            return ClosedMidFlightConn()
+
+        cells, owners = self.db_cls._serialize_snapshot_cells({"Mod": {"k": "v"}})
+        with self.assertRaisesRegex(sqlite3.OperationalError, "connection lost on commit"):
+            self.db_cls._write_sqlite_cells_atomic(
+                dest, cells, owners, open_sqlite=closing_open
+            )
+
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            self.assertFalse(Path(f"{dest}{suffix}").exists())
+        self.assertEqual(list(self.tmpdir.glob(".closed-on-error.db*.tmp*")), [])
+
+    def test_empty_owners_table_backfills_from_kv_and_preserves_emptied_owner(self):
+        db = self.make_db(tg_id=103)
+        conn = sqlite3.connect(str(db._db_file))
+        try:
+            conn.execute(
+                "CREATE TABLE kv (owner TEXT NOT NULL, key TEXT NOT NULL, "
+                "value BLOB NOT NULL, PRIMARY KEY (owner, key)) WITHOUT ROWID"
+            )
+            conn.execute(
+                "CREATE TABLE owners (owner TEXT PRIMARY KEY) WITHOUT ROWID"
+            )
+            conn.execute(
+                "INSERT INTO kv VALUES (?, ?, ?)",
+                ("SoloMod", "only", orjson.dumps("val")),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        db.read()
+        self.assertFalse(db._writes_blocked)
+        self.assertEqual(dict(db), {"SoloMod": {"only": "val"}})
+
+        # owners table on disk must now be backfilled with SoloMod
+        self.assertEqual(
+            db._conn.execute("SELECT owner FROM owners").fetchall(),
+            [("SoloMod",)],
+        )
+
+        # Deleting the last key of SoloMod must preserve {"SoloMod": {}} across reload
+        del db["SoloMod"]["only"]
+        self.assertTrue(db.save())
+        db.close()
+
+        reloaded = self.make_db(tg_id=103)
+        reloaded.read()
+        self.assertFalse(reloaded._writes_blocked)
+        self.assertEqual(dict(reloaded), {"SoloMod": {}})
+
+    def test_owners_upgrade_failure_rolls_back_table_creation_atomically(self):
+        db = self.make_db(tg_id=104)
+        conn = sqlite3.connect(str(db._db_file))
+        try:
+            conn.execute(
+                "CREATE TABLE kv (owner TEXT NOT NULL, key TEXT NOT NULL, "
+                "value BLOB NOT NULL, PRIMARY KEY (owner, key)) WITHOUT ROWID"
+            )
+            conn.execute(
+                "INSERT INTO kv VALUES (?, ?, ?)",
+                ("ModA", "k", orjson.dumps(1)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        real_open = self.db_cls._open_sqlite
+
+        def failing_upgrade_open(path, *, create_schema=True):
+            real_conn = real_open(path, create_schema=create_schema)
+
+            class FailingUpgradeConn:
+                @property
+                def in_transaction(self):
+                    return real_conn.in_transaction
+
+                def execute(self, sql, *args):
+                    return real_conn.execute(sql, *args)
+
+                def executemany(self, sql, seq):
+                    if "INTO owners" in sql:
+                        raise sqlite3.OperationalError("simulated crash during owners backfill")
+                    return real_conn.executemany(sql, seq)
+
+                def close(self):
+                    return real_conn.close()
+
+            return FailingUpgradeConn()
+
+        with patch.object(db, "_open_sqlite", side_effect=failing_upgrade_open):
+            db.read()
+
+        self.assertTrue(db._writes_blocked)
+        self.assertIsNone(db._conn)
+        self.assertEqual(dict(db), {})
+
+        # Both CREATE TABLE owners and inserts must have rolled back atomically
+        verify = sqlite3.connect(str(db._db_file))
+        try:
+            owners_table = verify.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owners'"
+            ).fetchone()
+            kv_rows = verify.execute("SELECT owner, key, value FROM kv").fetchall()
+        finally:
+            verify.close()
+        self.assertIsNone(owners_table)
+        self.assertEqual(kv_rows, [("ModA", "k", orjson.dumps(1))])
+
+    def test_replace_sqlite_atomically_succeeds_when_eager_reopen_fails_and_reopens_lazily(self):
+        db = self.make_db(tg_id=105)
+        db._db_file.write_bytes(b"{corrupt")
+        db.read()
+        self.assertTrue(db._writes_blocked)
+
+        db.unblock_writes()
+        self.assertTrue(db._replace_corrupt_on_save)
+        db.update({"Recovered": {"step": 1}})
+
+        real_open = self.db_cls._open_sqlite
+        reopen_failures = [True]
+
+        def flaky_reopen(path, *, create_schema=True):
+            if Path(path) == db._db_file and reopen_failures:
+                reopen_failures.pop()
+                raise OSError("transient reopen error")
+            return real_open(path, create_schema=create_schema)
+
+        db._open_sqlite = flaky_reopen
+
+        self.assertTrue(db.save())
+        self.assertFalse(db._replace_corrupt_on_save)
+        self.assertIsNone(db._conn)
+        self.assertTrue(db._last_saved_data)
+        self.logger.warning.assert_called()
+        self.assertEqual(read_sqlite_kv(db._db_file), {"Recovered": {"step": 1}})
+
+        # Next save lazily reopens _conn cleanly and persists new changes
+        self.assertTrue(db.set("Recovered", "step", 2))
+        self.assertIsNotNone(db._conn)
+        self.assertEqual(read_sqlite_kv(db._db_file), {"Recovered": {"step": 2}})
+
+    def test_legacy_json_migration_serializes_each_cell_only_once(self):
+        db = self.make_db(tg_id=106)
+        legacy = self.tmpdir / "config-106.json"
+        payload = {
+            "ModA": {"k1": 1, "k2": [2, 3]},
+            "ModB": {"flag": True},
+            "EmptyMod": {},
+        }
+        legacy.write_text(json.dumps(payload), encoding="utf-8")
+
+        real_dumps = orjson.dumps
+        dumps_calls = []
+
+        def spy_dumps(obj, **kwargs):
+            dumps_calls.append(obj)
+            return real_dumps(obj, **kwargs)
+
+        self.ns["orjson"] = SimpleNamespace(
+            dumps=spy_dumps,
+            loads=orjson.loads,
+            JSONDecodeError=orjson.JSONDecodeError,
+            OPT_NON_STR_KEYS=orjson.OPT_NON_STR_KEYS,
+        )
+
+        db.read()
+
+        self.assertFalse(db._writes_blocked)
+        self.assertEqual(dict(db), payload)
+        self.assertEqual(read_sqlite_kv(db._db_file), payload)
+        self.assertEqual(len(dumps_calls), 3)
 
 
 class RedisDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
@@ -739,6 +1430,155 @@ class RedisDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
         db["Mod"]["sync"] = False
         self.assertFalse(db.save())
         self.assertTrue(db._redis_dirty)
+
+
+class HerokuWebSwitchSqliteTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="ratko-web-switch-"))
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+        self.sessions_dir = self.tmpdir / "sessions"
+        self.sessions_dir.mkdir()
+        self.loaded_dir = self.tmpdir / "loaded_modules"
+        self.loaded_dir.mkdir()
+
+        self.db_cls, self.db_ns, _ = make_database_factory()
+        loader_ns = SimpleNamespace(
+            Module=object,
+            tds=lambda cls: cls,
+            command=lambda *a, **kw: (lambda fn: fn),
+        )
+        web_ns = {
+            "asyncio": asyncio,
+            "json": json,
+            "logging": logging,
+            "os": os,
+            "string": __import__("string"),
+            "time": time,
+            "Path": Path,
+            "Database": self.db_cls,
+            "loader": loader_ns,
+            "main": SimpleNamespace(
+                BASE_PATH=self.tmpdir,
+                SESSIONS_DIR=str(self.sessions_dir),
+                generate_inline_bot_username=lambda: "new_inline_bot",
+            ),
+            "security": SimpleNamespace(__name__="heroku.security"),
+            "utils": self.db_ns["utils"],
+            "LOADED_MODULES_PATH": self.loaded_dir,
+            "logger": Mock(),
+            "Message": object,
+            "User": object,
+            "InlineCall": object,
+            "CustomTelegramClient": object,
+        }
+        self.web_cls = load_definition(
+            "heroku/modules/heroku_web.py", "HerokuWebMod", web_ns
+        )
+
+    def _make_mod(self, old_id: int = 111, *, redis_client=None):
+        db = self.db_cls(SimpleNamespace(tg_id=old_id))
+        db._db_file = self.tmpdir / f"config-{old_id}.db"
+        if redis_client is not None:
+            db._redis = redis_client
+        self.addCleanup(db.close)
+
+        old_session = self.sessions_dir / f"ratko-{old_id}.session"
+        old_session.write_bytes(b"old-session")
+
+        mod = self.web_cls()
+        mod.tg_id = old_id
+        mod._db = db
+        mod._client = SimpleNamespace(
+            session=SimpleNamespace(filename=str(old_session))
+        )
+        mod._save_switch_session = AsyncMock()
+        return mod, db, old_session
+
+    async def test_copy_switch_db_writes_sqlite_snapshot_and_redis(self):
+        fake_redis = FakeRedis()
+        fake_redis.set = lambda k, v: fake_redis.store.__setitem__(k, v)
+        mod, _, _ = self._make_mod(old_id=111, redis_client=fake_redis)
+
+        data = {"heroku.main": {"prefix": "!"}, "Mod": {"x": 42}}
+        await mod._copy_switch_db(222, data)
+
+        new_db = self.tmpdir / "config-222.db"
+        self.assertTrue(new_db.exists())
+        self.assertFalse((self.tmpdir / "config-222.json").exists())
+        self.assertEqual(read_sqlite_kv(new_db), data)
+        self.assertEqual(stat.S_IMODE(new_db.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(fake_redis.store["222"]), data)
+
+    async def test_switch_account_flushes_closes_archives_sqlite_and_legacy_json(self):
+        mod, db, _ = self._make_mod(old_id=111)
+        db.update(
+            {
+                "heroku.main": {"k": "v"},
+                "heroku.inline": {"bot_token": "secret-tok", "bot_id": 99},
+                "heroku.security": {"owner": [111], "all_users": [111]},
+            }
+        )
+        self.assertTrue(db.save())
+        # Pending debounced change in memory (unflushed until _switch_account flushes)
+        db.set("heroku.main", "pending", "yes")
+        # Legacy JSON files for old & new accounts
+        old_legacy_json = self.tmpdir / "config-111.json"
+        old_legacy_json.write_text('{"legacy": {"old": 1}}', encoding="utf-8")
+        new_legacy_json = self.tmpdir / "config-222.json"
+        new_legacy_json.write_text('{"legacy": {"new": 2}}', encoding="utf-8")
+
+        new_client = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=222)))
+        await mod._switch_account(new_client)
+
+        # Old DB connection was flushed, closed, and write-blocked; exit flusher must NOT recreate it
+        self.assertIsNone(db._conn)
+        self.assertTrue(db._writes_blocked)
+        db._flush_pending()
+        self.assertFalse((self.tmpdir / "config-111.db").exists())
+        self.assertFalse(old_legacy_json.exists())
+        self.assertFalse(new_legacy_json.exists())
+        self.assertEqual(len(list(self.tmpdir.glob("config-111.db.bak-switch-*"))), 1)
+        self.assertEqual(len(list(self.tmpdir.glob("config-111.json.bak-switch-*"))), 1)
+        self.assertEqual(len(list(self.tmpdir.glob("config-222.json.bak-switch-*"))), 1)
+
+        # New SQLite DB contains flushed + sanitized data
+        new_db_path = self.tmpdir / "config-222.db"
+        self.assertTrue(new_db_path.exists())
+        migrated = read_sqlite_kv(new_db_path)
+        self.assertEqual(migrated["heroku.main"]["pending"], "yes")
+        self.assertIsNone(migrated["heroku.inline"]["bot_token"])
+        self.assertNotIn("bot_id", migrated["heroku.inline"])
+        self.assertEqual(migrated["heroku.inline"]["custom_bot"], "new_inline_bot")
+        self.assertEqual(migrated["heroku.security"]["owner"], [222])
+
+    async def test_switch_account_rollback_restores_old_db_and_removes_new_db(self):
+        mod, db, _ = self._make_mod(old_id=111)
+        db.update({"heroku.main": {"stay": True}})
+        self.assertTrue(db.save())
+        old_legacy = self.tmpdir / "config-111.json"
+        old_legacy.write_text('{"old": {"a": 1}}', encoding="utf-8")
+        # Also create an existing target DB + sidecar for new_id to confirm restoration
+        existing_new_db = self.tmpdir / "config-222.db"
+        self.db_cls.write_sqlite_snapshot(existing_new_db, {"Prior": {"keep": 1}})
+
+        mod._save_switch_session = AsyncMock(side_effect=RuntimeError("session save boom"))
+        new_client = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(id=222)))
+
+        with self.assertRaises(RuntimeError):
+            await mod._switch_account(new_client)
+
+        self.assertFalse(db._writes_blocked)
+        self.assertTrue((self.tmpdir / "config-111.db").exists())
+        self.assertEqual(read_sqlite_kv(self.tmpdir / "config-111.db"), {"heroku.main": {"stay": True}})
+        self.assertTrue(old_legacy.exists())
+        self.assertTrue(existing_new_db.exists())
+        self.assertEqual(read_sqlite_kv(existing_new_db), {"Prior": {"keep": 1}})
+        self.assertEqual(list(self.tmpdir.glob("*.bak-switch-*")), [])
+
+        # Subsequent writes on rolled-back old DB still succeed
+        db["heroku.main"]["after_rollback"] = True
+        self.assertTrue(db.save())
+        self.assertTrue(read_sqlite_kv(self.tmpdir / "config-111.db")["heroku.main"]["after_rollback"])
 
 
 if __name__ == "__main__":

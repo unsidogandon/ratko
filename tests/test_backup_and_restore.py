@@ -5,6 +5,7 @@ import contextlib
 import copy
 import datetime
 import html
+import inspect
 import io
 import logging
 import math
@@ -22,7 +23,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import orjson
 
-from test_database_durability import FakeRedis, make_database_factory
+from test_database_durability import FakeRedis, make_database_factory, read_sqlite_kv
 from test_runtime_performance import load_definition
 
 
@@ -81,7 +82,7 @@ def _make_backup_harness(
 
     client = SimpleNamespace(tg_id=tg_id, get_messages=AsyncMock(return_value=[]))
     db = db_cls(client)
-    db._db_file = tmpdir / f"config-{tg_id}.json"
+    db._db_file = tmpdir / f"config-{tg_id}.db"
     if redis_client is not None:
         db._redis = redis_client
 
@@ -131,6 +132,7 @@ def _make_backup_harness(
         "copy": copy,
         "datetime": datetime,
         "html": html,
+        "inspect": inspect,
         "io": io,
         "logging": logging,
         "math": math,
@@ -300,10 +302,11 @@ class RestoreValidationAndRollbackTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("restore_failed", answered[0][0])
 
                 self.assertEqual(dict(h.db), initial_db)
-                self.assertEqual(orjson.loads(h.db._db_file.read_bytes()), initial_db)
+                self.assertEqual(read_sqlite_kv(h.db._db_file), initial_db)
                 self.assertEqual(existing_py.read_bytes(), b"# live module\n")
                 self.assertEqual([p.name for p in h.loaded_mods_dir.iterdir()], ["Existing_123.py"])
                 h.mod.invoke.assert_not_awaited()
+                h.db.close()
 
     async def test_restoreall_corrupt_py_entry_in_mods_zip_does_not_mutate_anything(self):
         h = _make_backup_harness(self.tmpdir)
@@ -471,9 +474,10 @@ class RestoreValidationAndRollbackTest(unittest.IsolatedAsyncioTestCase):
             {"Alpha": "https://example.com/alpha.py"},
         )
         self.assertEqual(
-            orjson.loads(h1.db._db_file.read_bytes())["LoaderMod"]["loaded_modules"],
+            read_sqlite_kv(h1.db._db_file)["LoaderMod"]["loaded_modules"],
             {"Alpha": "https://example.com/alpha.py"},
         )
+        h1.db.close()
         self.assertFalse(h1.db._save_scheduled)
         self.assertIsNone(h1.db._save_handle)
         h1.mod.invoke.assert_awaited_once_with("restart", "-f", peer=1001)
@@ -564,6 +568,10 @@ class RestoreValidationAndRollbackTest(unittest.IsolatedAsyncioTestCase):
                 h.db.update(copy.deepcopy(initial_db))
                 self.assertTrue(h.db.save())
                 prev_last_saved = h.db._last_saved_data
+                prev_saved_cells = dict(h.db._saved_cells)
+                prev_saved_owners = set(h.db._saved_owners)
+                prev_dirty_keys = set(h.db._dirty_keys)
+                prev_full_sync = h.db._full_sync_needed
 
                 existing_py = h.loaded_mods_dir / "Existing_123.py"
                 existing_py.write_bytes(b"# before\n")
@@ -612,9 +620,15 @@ class RestoreValidationAndRollbackTest(unittest.IsolatedAsyncioTestCase):
                 # DB rolled back, cached metadata restored, disk files rolled back, no restart
                 self.assertEqual(dict(h.db), initial_db)
                 self.assertEqual(h.db._last_saved_data, prev_last_saved)
+                self.assertEqual(h.db._saved_cells, prev_saved_cells)
+                self.assertEqual(h.db._saved_owners, prev_saved_owners)
+                self.assertEqual(h.db._dirty_keys, prev_dirty_keys)
+                self.assertEqual(h.db._full_sync_needed, prev_full_sync)
+                self.assertEqual(read_sqlite_kv(h.db._db_file), initial_db)
                 self.assertEqual(existing_py.read_bytes(), b"# before\n")
                 self.assertFalse((h.loaded_mods_dir / "Added_123.py").exists())
                 h.mod.invoke.assert_not_awaited()
+                h.db.close()
 
     async def test_redis_restore_success_and_failure_never_leak_saving_task(self):
         # 1. Failure path: remote_force_save fails -> rolls back and spawns no _saving_task
@@ -676,15 +690,35 @@ class RestoreValidationAndRollbackTest(unittest.IsolatedAsyncioTestCase):
         h.db.update(copy.deepcopy(snapshot))
         self.assertTrue(h.db.save())
 
-        # Externally delete DB file while _last_saved_data still caches snapshot bytes
-        h.db._db_file.unlink()
+        # Externally delete DB file (and sidecars) while _last_saved_data is still cached
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            Path(f"{h.db._db_file}{suffix}").unlink(missing_ok=True)
         self.assertFalse(h.db._db_file.exists())
 
         await h.mod.restoredb(_make_reply_message(orjson.dumps(snapshot)))
 
         self.assertTrue(h.db._db_file.exists())
-        self.assertEqual(orjson.loads(h.db._db_file.read_bytes()), snapshot)
+        self.assertEqual(read_sqlite_kv(h.db._db_file), snapshot)
         h.mod.invoke.assert_awaited_once_with("restart", "-f", peer=1001)
+        h.db.close()
+
+    async def test_persist_db_checks_force_signature_without_swallowing_internal_typeerror(self):
+        h = _make_backup_harness(self.tmpdir)
+
+        # Legacy 0-arg save() works without passing force
+        legacy_calls = []
+        h.db.save = lambda: legacy_calls.append("called") or True
+        self.assertTrue(await h.mod._persist_db())
+        self.assertEqual(legacy_calls, ["called"])
+
+        # Genuine TypeError raised INSIDE save(force=True) must NOT be swallowed
+        def broken_save(*, force=False):
+            raise TypeError("internal bug inside save")
+
+        h.db.save = broken_save
+        with self.assertRaisesRegex(TypeError, "internal bug inside save"):
+            await h.mod._persist_db()
+        h.db.close()
 
     # --- Batch 1 integration: unblock_writes() & fail-fast on blocked restoremods ---
 
@@ -737,8 +771,9 @@ class RestoreValidationAndRollbackTest(unittest.IsolatedAsyncioTestCase):
 
                 self.assertFalse(h.db._writes_blocked)
                 self.assertEqual(dict(h.db), expected_db)
-                self.assertEqual(orjson.loads(h.db._db_file.read_bytes()), expected_db)
+                self.assertEqual(read_sqlite_kv(h.db._db_file), expected_db)
                 h.mod.invoke.assert_awaited_once_with("restart", "-f", peer=1001)
+                h.db.close()
 
     async def test_restoremods_fails_fast_when_writes_blocked_without_touching_disk(self):
         h = _make_backup_harness(self.tmpdir)
