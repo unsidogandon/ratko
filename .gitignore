@@ -179,8 +179,16 @@ heroku.log.*
 ratko.log.*
 config-*.json*.tmp
 config-*.json.corrupt-*
+*.bak-switch-*
 .config*.json*.tmp
 unknown_errors.txt
+
+# Local backups & databases
+*.backup
+db-backup-*.json
+db-converted-*.json
+*.db
+*.sqlite*
 
 # Local runtime artifacts
 omniload_storage/

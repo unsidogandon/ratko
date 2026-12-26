@@ -182,8 +182,21 @@ Pipfile.lock
 heroku.log.*
 ratko.log.*
 config-*.json*.tmp
+config-*.json.corrupt-*
+*.bak-switch-*
 .config*.json*.tmp
 unknown_errors.txt
+
+# Local backups, databases & secrets
+*.backup
+db-backup-*.json
+db-converted-*.json
+*.db
+*.sqlite*
+.env.*
+*.pem
+*.key
+*credentials*.json
 
 *.sock
 
