@@ -81,6 +81,7 @@ class LoaderMod(loader.Module):
         self._secure_boot = False
         self._links_cache = {}
         self._storage: RemoteStorage = None
+        self._autosave_idle_ticks = 0
 
         self.config = loader.ModuleConfig(
             loader.ConfigValue(
@@ -153,6 +154,7 @@ class LoaderMod(loader.Module):
 
     @loader.loop(interval=3, wait_before=True, autostart=True)
     async def _config_autosaver(self):
+        saved_any = False
         for mod in self.allmodules.modules + self.allmodules.libraries:
             if (
                 not hasattr(mod, "config")
@@ -177,10 +179,19 @@ class LoaderMod(loader.Module):
             pointer("__config__", {}).update(updates)
             for option in updates:
                 delattr(mod.config._config[option], "_save_marker")
+            saved_any = True
 
-        # Also detect edits made directly through the legacy dict API. Database
-        # save() skips disk writes when this snapshot has not changed.
-        self._db.save()
+        # Flush immediately when ModuleConfig values changed; otherwise only run
+        # the legacy direct-dict-mutation fallback every 20 ticks (~60s) instead
+        # of serializing the whole DB every 3s.
+        if saved_any:
+            self._autosave_idle_ticks = 0
+            self._db.save()
+        else:
+            self._autosave_idle_ticks = getattr(self, "_autosave_idle_ticks", 0) + 1
+            if self._autosave_idle_ticks >= 20:
+                self._autosave_idle_ticks = 0
+                self._db.save()
 
     def update_modules_in_db(self):
         if self.allmodules.secure_boot:

@@ -871,10 +871,58 @@ def is_serializable(x: typing.Any, /) -> bool:
     :return: True if object is JSON-serializable, False otherwise
     """
     # Exact trivial types are always JSON-serializable; this skips a
-    # full json.dumps of the (always-string) owner/key on every
+    # full serialization of the (always-string) owner/key on every
     # Database.set call
-    if type(x) in _TRIVIALLY_SERIALIZABLE:
+    t = type(x)
+    if t in _TRIVIALLY_SERIALIZABLE:
         return True
+
+    if t is dict or t is list or t is tuple:
+        active = {id(x)}
+        stack = [
+            (id(x), True, iter(x.items()))
+            if t is dict
+            else (id(x), False, iter(x))
+        ]
+        fallback = False
+        while stack:
+            obj_id, is_dict, iterator = stack[-1]
+            try:
+                item = next(iterator)
+            except StopIteration:
+                stack.pop()
+                active.remove(obj_id)
+                continue
+
+            if is_dict:
+                k, v = item
+                if type(k) not in _TRIVIALLY_SERIALIZABLE:
+                    fallback = True
+                    break
+            else:
+                v = item
+
+            vt = type(v)
+            if vt in _TRIVIALLY_SERIALIZABLE:
+                continue
+            if vt is dict:
+                vid = id(v)
+                if vid in active:
+                    return False
+                active.add(vid)
+                stack.append((vid, True, iter(v.items())))
+            elif vt is list or vt is tuple:
+                vid = id(v)
+                if vid in active:
+                    return False
+                active.add(vid)
+                stack.append((vid, False, iter(v)))
+            else:
+                fallback = True
+                break
+
+        if not fallback:
+            return True
 
     try:
         json.dumps(x)

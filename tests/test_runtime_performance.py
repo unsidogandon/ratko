@@ -729,8 +729,11 @@ class ConfigAutosaverTest(unittest.IsolatedAsyncioTestCase):
     async def test_clean_config_keeps_the_legacy_database_check(self):
         module = self.make_module(marked=False)
         self.loader.allmodules.modules.append(module)
-        await self.autosave(self.loader)
+        for _ in range(19):
+            await self.autosave(self.loader)
         module.pointer.assert_not_called()
+        self.db.save.assert_not_called()
+        await self.autosave(self.loader)
         self.db.save.assert_called_once()
 
     async def test_failed_pointer_write_does_not_discard_save_markers(self):

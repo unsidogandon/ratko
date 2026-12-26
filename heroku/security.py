@@ -12,6 +12,7 @@
 # You can redistribute it and/or modify it under the terms of the GNU AGPLv3
 # 🔑 https://www.gnu.org/licenses/agpl-3.0.html
 
+import collections
 import logging
 import time
 import typing
@@ -153,6 +154,35 @@ def _sec(func: Command, flags: int) -> Command:
     return func
 
 
+_CHANNEL_EDIT_CACHE_TTL = 30.0
+_CHANNEL_EDIT_NEGATIVE_CACHE_TTL = 3.0
+_CHANNEL_EDIT_CACHE_MAX = 512
+
+
+async def _resolve_channel_editor_uncached(
+    client: CustomTelegramClient,
+    chat_id: int,
+    message_id: int,
+) -> int | None:
+    """Resolve the admin user_id for a broadcast channel edit via admin log."""
+    async for log_event in client.iter_admin_log(
+        chat_id,
+        limit=10,
+        edit=True,
+    ):
+        prev_message = getattr(
+            getattr(log_event, "action", None), "prev_message", None
+        )
+        if prev_message is None and getattr(log_event, "changed_message", False):
+            prev_message = getattr(log_event, "old", None)
+        if (
+            prev_message is not None
+            and getattr(prev_message, "id", None) == message_id
+        ):
+            return getattr(log_event, "user_id", None)
+    return None
+
+
 class SecurityManager:
     """Manages command execution security policy"""
 
@@ -160,6 +190,9 @@ class SecurityManager:
         self._client = client
         self._db = db
         self._cache: dict[int, dict] = {}
+        self._channel_edit_cache: collections.OrderedDict[
+            tuple[int, int, typing.Any], tuple[float, int | None]
+        ] = collections.OrderedDict()
         self._last_warning: int = 0
         self._sgroups: dict[str, SecurityGroup] = {}
         self._rights_last_reload: float = 0.0
@@ -411,6 +444,46 @@ class SecurityManager:
 
         return False
 
+    async def resolve_channel_editor(self, message: Message) -> int | None:
+        """Resolve and cache the admin user_id for a broadcast channel edit."""
+        chat_id = utils.get_chat_id(message)
+        edit_date = message.edit_date
+        edit_ts = (
+            edit_date.timestamp() if hasattr(edit_date, "timestamp") else edit_date
+        )
+        cache_key = (chat_id, message.id, edit_ts)
+
+        cache = getattr(self, "_channel_edit_cache", None)
+        if cache is None:
+            cache = collections.OrderedDict()
+            self._channel_edit_cache = cache
+
+        now = time.monotonic()
+        cached = cache.get(cache_key)
+        if cached is not None:
+            expires_at, editor_id = cached
+            if now < expires_at:
+                return editor_id
+            del cache[cache_key]
+
+        editor_id = await _resolve_channel_editor_uncached(
+            self._client, chat_id, message.id
+        )
+
+        now = time.monotonic()
+        ttl = (
+            _CHANNEL_EDIT_NEGATIVE_CACHE_TTL
+            if editor_id is None
+            else _CHANNEL_EDIT_CACHE_TTL
+        )
+        while cache and (
+            len(cache) >= _CHANNEL_EDIT_CACHE_MAX
+            or next(iter(cache.values()))[0] <= now
+        ):
+            cache.popitem(last=False)
+        cache[cache_key] = (now + ttl, editor_id)
+        return editor_id
+
     async def check(
         self,
         message: Message | None,
@@ -449,14 +522,11 @@ class SecurityManager:
             and not message.is_group
             and message.edit_date
         ):
-            async for event in self._client.iter_admin_log(
-                utils.get_chat_id(message),
-                limit=10,
-                edit=True,
-            ):
-                if event.action.prev_message.id == message.id:
-                    user_id = event.user_id
-                    is_channel = True
+            is_channel = True
+            editor_id = await self.resolve_channel_editor(message)
+            if editor_id is None:
+                return False
+            user_id = editor_id
 
         if (
             user_id == self._client.tg_id

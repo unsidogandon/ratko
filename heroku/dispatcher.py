@@ -575,24 +575,16 @@ class CommandDispatcher:
             return False
 
         if message.is_channel and message.edit_date and not message.is_group:
-            matched = False
-            async for log_event in self._client.iter_admin_log(
-                chat_id,
-                limit=10,
-                edit=True,
-            ):
-                prev_message = getattr(
-                    getattr(log_event, "action", None), "prev_message", None
+            resolve_editor = getattr(self.security, "resolve_channel_editor", None)
+            if resolve_editor is not None:
+                editor_id = await resolve_editor(message)
+            else:
+                editor_id = await security._resolve_channel_editor_uncached(
+                    self._client, chat_id, message.id
                 )
-                if prev_message is not None and prev_message.id == message.id:
-                    if log_event.user_id != self._client.tg_id:
-                        logger.debug("Ignoring edit in channel")
-                        return False
-
-                    matched = True
-                    break
-
-            if not matched:
+            if editor_id != self._client.tg_id:
+                if editor_id is not None:
+                    logger.debug("Ignoring edit in channel")
                 return False
 
         _cmd_offset = len(prefix) + len(_cmd) - len(_cmd.strip())
@@ -921,6 +913,7 @@ class CommandDispatcher:
             whitelist_chats and chat_id not in whitelist_chats
         ):
             logger.debug("Message is blocklisted")
+            return
 
         # Read once per message instead of once per watcher
         bl = self._db.get_nocopy(main.__name__, "disabled_watchers", {})
