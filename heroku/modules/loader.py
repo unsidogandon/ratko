@@ -33,7 +33,6 @@ from importlib.machinery import ModuleSpec
 from pathlib import Path
 from urllib.parse import urlparse
 
-import requests
 from herokutl.tl.custom import Message
 from herokutl.errors.common import ScamDetectionError
 from herokutl.errors.rpcerrorlist import MediaCaptionTooLongError
@@ -588,18 +587,17 @@ class LoaderMod(loader.Module):
                     auth=self.config["basic_auth"],
                     trusted_url=self.config["MODULES_REPO"],
                 )
-            except requests.exceptions.HTTPError as e:
-                logger.warning(
-                    "Failed to download module %s from %s: %s",
-                    module_name,
-                    url,
-                    e,
-                )
-                if message is not None:
-                    await utils.answer(message, self.strings["no_module"])
-
-                return MODULE_LOADING_FAILED
             except Exception as e:
+                requests_mod = sys.modules.get("requests")
+                http_error_cls = (
+                    getattr(
+                        getattr(requests_mod, "exceptions", None),
+                        "HTTPError",
+                        None,
+                    )
+                    if requests_mod is not None
+                    else None
+                )
                 logger.warning(
                     "Failed to download module %s from %s: %s",
                     module_name,
@@ -607,16 +605,19 @@ class LoaderMod(loader.Module):
                     e,
                 )
                 if message is not None:
-                    err_text = str(e).strip()
-                    await utils.answer(
-                        message,
-                        (
-                            f"{self.strings['load_failed']}\n"
-                            f"<code>{utils.escape_html(err_text)}</code>"
+                    if http_error_cls is not None and isinstance(e, http_error_cls):
+                        await utils.answer(message, self.strings["no_module"])
+                    else:
+                        err_text = str(e).strip()
+                        await utils.answer(
+                            message,
+                            (
+                                f"{self.strings['load_failed']}\n"
+                                f"<code>{utils.escape_html(err_text)}</code>"
+                            )
+                            if err_text
+                            else self.strings["load_failed"],
                         )
-                        if err_text
-                        else self.strings["load_failed"],
-                    )
 
                 return MODULE_LOADING_FAILED
 

@@ -6,6 +6,7 @@ import base64
 import collections
 import contextlib
 import copy
+import enum
 import functools
 import html
 import inspect
@@ -17,6 +18,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -27,7 +29,7 @@ import weakref
 import orjson
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import quote
 
 
@@ -1173,6 +1175,13 @@ class RuntimeInfoTest(unittest.IsolatedAsyncioTestCase):
             get_ram_usage=lambda: 1,
             get_placeholders=get_placeholders,
         )
+        self.mock_psutil = SimpleNamespace(
+            cpu_count=Mock(return_value=1),
+            cpu_percent=Mock(return_value=0),
+        )
+        psutil_patcher = patch.dict(sys.modules, {"psutil": self.mock_psutil})
+        psutil_patcher.start()
+        self.addCleanup(psutil_patcher.stop)
         self.namespace = {
             "utils": self.utils,
             "time": time,
@@ -1185,7 +1194,6 @@ class RuntimeInfoTest(unittest.IsolatedAsyncioTestCase):
             ),
             "version": SimpleNamespace(__version__=(6, 6, 6), branch="test"),
             "herokutl": SimpleNamespace(__version__="2.2.0.dev4"),
-            "psutil": SimpleNamespace(cpu_count=lambda **kwargs: 1, cpu_percent=lambda: 0),
             "DEFAULT_INFO_MESSAGE": "fallback {build}",
         }
         collect = load_definition(
@@ -1209,6 +1217,7 @@ class RuntimeInfoTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(text, "build|0.00|Clean|current")
         self.assertEqual(len(self.thread_ids), 4)
         self.assertNotIn(threading.get_ident(), self.thread_ids)
+        self.mock_psutil.cpu_percent.assert_called_once()
 
     async def test_rich_render_without_a_banner_keeps_the_empty_figure_guard(self):
         self.module._get_effective_info_template = (
@@ -1222,6 +1231,528 @@ class RuntimeInfoTest(unittest.IsolatedAsyncioTestCase):
         text = await self.render(self.module, time.perf_counter_ns())
         self.assertEqual(text, "fallback build")
         self.namespace["logger"].exception.assert_called_once()
+
+
+class ContentChannelOptimizationTest(unittest.IsolatedAsyncioTestCase):
+    class FakeChannel:
+        def __init__(self, id, title="ratko-userbot", *, left=False):
+            self.id = id
+            self.title = title
+            self.left = left
+
+    class FakePeerChannel:
+        def __init__(self, channel_id):
+            self.channel_id = channel_id
+
+        def __eq__(self, other):
+            return (
+                isinstance(other, ContentChannelOptimizationTest.FakePeerChannel)
+                and self.channel_id == other.channel_id
+            )
+
+        def __repr__(self):
+            return f"FakePeerChannel({self.channel_id!r})"
+
+    def _make_db(self, client, initial_channel_id=None, *, is_private=True):
+        namespace = {
+            "asyncio": asyncio,
+            "collections": collections,
+            "contextlib": contextlib,
+            "copy": copy,
+            "json": json,
+            "logging": logging,
+            "os": os,
+            "re": re,
+            "sqlite3": sqlite3,
+            "stat": stat,
+            "threading": threading,
+            "time": time,
+            "typing": SimpleNamespace(Any=object, NoReturn=object),
+            "Path": Path,
+            "orjson": orjson,
+            "redis": None,
+            "EditTitleRequest": Mock(),
+            "Channel": self.FakeChannel,
+            "Message": object,
+            "PeerChannel": self.FakePeerChannel,
+            "User": object,
+            "main": SimpleNamespace(BASE_PATH=Path(".")),
+            "utils": SimpleNamespace(
+                is_serializable=lambda v: True,
+                is_private_asset_channel=AsyncMock(return_value=is_private),
+                invite_inline_bot=AsyncMock(),
+                asset_channel=AsyncMock(),
+            ),
+            "register_exit_flusher": Mock(),
+            "register_secret_if_named": Mock(),
+            "register_secrets": Mock(),
+            "CustomTelegramClient": object,
+            "JSONSerializable": object,
+            "logger": Mock(),
+            "CONTENT_CHANNEL_TITLE": "ratko-userbot",
+            "LEGACY_CONTENT_CHANNEL_TITLE": "heroku-userbot",
+            "_RATKO_OWNER_MIGRATIONS": {},
+        }
+        db_cls = load_definition("heroku/database.py", "Database", namespace)
+        db = db_cls(client)
+        db._schedule_save = Mock(return_value=True)
+        if initial_channel_id is not None:
+            dict.__setitem__(db, "heroku.forums", {"channel_id": initial_channel_id})
+        return db, namespace["utils"]
+
+    async def test_fast_path_get_entity_avoids_iter_dialogs_and_caches(self):
+        channel = self.FakeChannel(id=777, title="ratko-userbot")
+        iter_called = []
+
+        async def fail_iter_dialogs():
+            iter_called.append(True)
+            if False:
+                yield None
+
+        client = SimpleNamespace(
+            tg_id=1,
+            get_entity=AsyncMock(return_value=channel),
+            iter_dialogs=fail_iter_dialogs,
+            heroku_inline=SimpleNamespace(init_complete=False),
+        )
+        db, mock_utils = self._make_db(client, initial_channel_id=777)
+
+        first = await db.ensure_content_channel()
+        self.assertIs(first, channel)
+        self.assertEqual(iter_called, [])
+        client.get_entity.assert_awaited_once_with(self.FakePeerChannel(777))
+        mock_utils.is_private_asset_channel.assert_awaited_once()
+        mock_utils.invite_inline_bot.assert_not_awaited()
+
+        # Second call hits in-memory cache with 0 extra get_entity RPCs,
+        # and still invites inline bot once inline.init_complete becomes True
+        client.heroku_inline.init_complete = True
+        second = await db.ensure_content_channel()
+        self.assertIs(second, channel)
+        client.get_entity.assert_awaited_once_with(self.FakePeerChannel(777))
+        mock_utils.invite_inline_bot.assert_awaited_once_with(client, channel)
+
+        # force=True bypasses the cache
+        third = await db.ensure_content_channel(force=True)
+        self.assertIs(third, channel)
+        self.assertEqual(client.get_entity.await_count, 2)
+
+        # close() and clear() invalidate the cache
+        db.close()
+        self.assertIsNone(db._content_channel_cache)
+        await db.ensure_content_channel()
+        self.assertIs(db._content_channel_cache, channel)
+        db.clear()
+        self.assertIsNone(db._content_channel_cache)
+
+    async def test_marked_channel_id_normalizes_to_peer_channel_and_cache_hits(self):
+        channel = self.FakeChannel(id=777, title="ratko-userbot")
+
+        async def fail_iter_dialogs():
+            raise AssertionError("iter_dialogs should not run on fast path")
+            if False:
+                yield None
+
+        client = SimpleNamespace(
+            tg_id=1,
+            get_entity=AsyncMock(return_value=channel),
+            iter_dialogs=fail_iter_dialogs,
+            heroku_inline=SimpleNamespace(init_complete=False),
+        )
+        db, _ = self._make_db(client, initial_channel_id=-100777)
+
+        first = await db.ensure_content_channel()
+        self.assertIs(first, channel)
+        client.get_entity.assert_awaited_once_with(self.FakePeerChannel(777))
+        # Cache matches normalized ID on subsequent call
+        dict.__setitem__(db, "heroku.forums", {"channel_id": -100777})
+        second = await db.ensure_content_channel()
+        self.assertIs(second, channel)
+        client.get_entity.assert_awaited_once()
+
+    async def test_user_collision_does_not_poison_iter_dialogs_and_left_channel_rejected(self):
+        # 1) Non-Channel (e.g. User) collision on fast path does not block iter_dialogs match
+        colliding_user = SimpleNamespace(id=555, first_name="Alice")
+        real_channel = self.FakeChannel(id=555, title="ratko-userbot")
+
+        async def iter_dialogs_collision():
+            yield SimpleNamespace(entity=real_channel, title="ratko-userbot")
+
+        client = SimpleNamespace(
+            tg_id=1,
+            get_entity=AsyncMock(return_value=colliding_user),
+            iter_dialogs=iter_dialogs_collision,
+            heroku_inline=SimpleNamespace(init_complete=False),
+        )
+        db, _ = self._make_db(client, initial_channel_id=555)
+        resolved = await db.ensure_content_channel()
+        self.assertIs(resolved, real_channel)
+
+        # 2) left=True channel is rejected on fast path and falls back to replacement
+        left_channel = self.FakeChannel(id=666, title="ratko-userbot", left=True)
+        active_channel = self.FakeChannel(id=667, title="ratko-userbot", left=False)
+
+        async def iter_dialogs_left():
+            yield SimpleNamespace(entity=left_channel, title="ratko-userbot")
+            yield SimpleNamespace(entity=active_channel, title="ratko-userbot")
+
+        client_left = SimpleNamespace(
+            tg_id=1,
+            get_entity=AsyncMock(return_value=left_channel),
+            iter_dialogs=iter_dialogs_left,
+            heroku_inline=SimpleNamespace(init_complete=False),
+        )
+        db_left, mock_utils_left = self._make_db(client_left, initial_channel_id=666)
+        mock_utils_left.is_private_asset_channel = AsyncMock(
+            side_effect=lambda _c, ent, allow_participants=True: not getattr(ent, "left", False)
+        )
+        resolved_left = await db_left.ensure_content_channel()
+        self.assertIs(resolved_left, active_channel)
+        self.assertEqual(db_left.get("heroku.forums", "channel_id"), 667)
+
+    async def test_falls_back_to_iter_dialogs_when_get_entity_fails_or_invalid(self):
+        fallback_channel = self.FakeChannel(id=888, title="ratko-userbot")
+
+        async def iter_dialogs():
+            yield SimpleNamespace(entity=fallback_channel, title="ratko-userbot")
+
+        client = SimpleNamespace(
+            tg_id=1,
+            get_entity=AsyncMock(side_effect=ValueError("not cached")),
+            iter_dialogs=iter_dialogs,
+            heroku_inline=SimpleNamespace(init_complete=False),
+        )
+        db, _ = self._make_db(client, initial_channel_id=888)
+
+        resolved = await db.ensure_content_channel()
+        self.assertIs(resolved, fallback_channel)
+
+        # Invalid direct lookup also falls back to iter_dialogs and picks titled channel
+        bad_channel = self.FakeChannel(id=999, title="not-mine")
+        good_channel = self.FakeChannel(id=1000, title="ratko-userbot")
+
+        async def iter_dialogs_invalid():
+            yield SimpleNamespace(entity=bad_channel, title="not-mine")
+            yield SimpleNamespace(entity=good_channel, title="ratko-userbot")
+
+        client2 = SimpleNamespace(
+            tg_id=1,
+            get_entity=AsyncMock(return_value=bad_channel),
+            iter_dialogs=iter_dialogs_invalid,
+            heroku_inline=SimpleNamespace(init_complete=False),
+        )
+        db2, mock_utils2 = self._make_db(client2, initial_channel_id=999)
+        mock_utils2.is_private_asset_channel = AsyncMock(
+            side_effect=lambda _c, ent, allow_participants=True: ent.id == 1000
+        )
+
+        resolved2 = await db2.ensure_content_channel()
+        self.assertIs(resolved2, good_channel)
+        self.assertEqual(db2.get("heroku.forums", "channel_id"), 1000)
+
+
+class InviteInlineBotOptimizationTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.admin_cls = type("ChannelParticipantAdmin", (), {})
+        self.creator_cls = type("ChannelParticipantCreator", (), {})
+        self.edit_admin_req = Mock(side_effect=lambda **kw: ("edit_admin", kw))
+        self.invite_req = Mock(side_effect=lambda peer, users: ("invite", peer, users))
+        self.clock = [1000.0]
+        self.namespace = {
+            "contextlib": contextlib,
+            "time": SimpleNamespace(monotonic=lambda: self.clock[0]),
+            "typing": SimpleNamespace(Any=object),
+            "CustomTelegramClient": object,
+            "hints": SimpleNamespace(EntityLike=object),
+            "ChannelParticipantAdmin": self.admin_cls,
+            "ChannelParticipantCreator": self.creator_cls,
+            "ChatAdminRights": Mock(side_effect=lambda **kw: ("rights", kw)),
+            "EditAdminRequest": self.edit_admin_req,
+            "InviteToChannelRequest": self.invite_req,
+        }
+        for name in (
+            "_VERIFIED_INLINE_INVITES_TTL",
+            "_VERIFIED_INLINE_INVITES_MAX",
+            "_verified_inline_invites",
+            "_normalize_invite_peer_id",
+        ):
+            load_definition("heroku/utils/other.py", name, self.namespace)
+        self.invite = load_definition(
+            "heroku/utils/other.py", "invite_inline_bot", self.namespace
+        )
+
+    async def test_skips_edit_admin_when_already_admin_and_deduplicates_mixed_peer_forms(self):
+        admin_info = self.admin_cls()
+        admin_info.admin_rights = SimpleNamespace(ban_users=True)
+        bot_user = SimpleNamespace(id=555, participant=admin_info)
+        peer_channel = SimpleNamespace(id=9001)
+        client = AsyncMock()
+        client.tg_id = 123
+        client.loader = SimpleNamespace(inline=SimpleNamespace(bot_id=555))
+        client.get_participants = AsyncMock(return_value=[bot_user])
+
+        await self.invite(client, peer_channel)
+        client.get_participants.assert_awaited_once_with(peer_channel, limit=100)
+        client.assert_not_awaited()
+        self.assertIn((123, 9001, 555), self.namespace["_verified_inline_invites"])
+
+        # Mixed peer forms share the exact same cache key -> 0 extra RPCs
+        for peer_variant in (
+            9001,
+            -1009001,
+            SimpleNamespace(channel_id=9001),
+            SimpleNamespace(id=9001),
+        ):
+            await self.invite(client, peer_variant)
+        client.get_participants.assert_awaited_once()
+        client.assert_not_awaited()
+
+        # force=True bypasses the TTL cache
+        await self.invite(client, peer_channel, force=True)
+        self.assertEqual(client.get_participants.await_count, 2)
+
+        # TTL expiration allows re-verification
+        self.clock[0] += 301.0
+        await self.invite(client, peer_channel)
+        self.assertEqual(client.get_participants.await_count, 3)
+
+    async def test_admin_without_ban_users_triggers_edit_admin_while_creator_skips(self):
+        weak_admin = self.admin_cls()
+        weak_admin.admin_rights = SimpleNamespace(ban_users=False)
+        bot_user = SimpleNamespace(id=555, participant=weak_admin)
+        peer = SimpleNamespace(id=9003)
+        client = AsyncMock()
+        client.tg_id = 123
+        client.loader = SimpleNamespace(inline=SimpleNamespace(bot_id=555))
+        client.get_participants = AsyncMock(return_value=[bot_user])
+
+        await self.invite(client, peer)
+        client.assert_awaited_once()
+        self.assertIn((123, 9003, 555), self.namespace["_verified_inline_invites"])
+
+        # Creator always skips EditAdminRequest
+        creator_info = self.creator_cls()
+        creator_bot = SimpleNamespace(id=555, participant=creator_info)
+        peer_creator = SimpleNamespace(id=9004)
+        client2 = AsyncMock()
+        client2.tg_id = 123
+        client2.loader = SimpleNamespace(inline=SimpleNamespace(bot_id=555))
+        client2.get_participants = AsyncMock(return_value=[creator_bot])
+
+        await self.invite(client2, peer_creator)
+        client2.assert_not_awaited()
+        self.assertIn((123, 9004, 555), self.namespace["_verified_inline_invites"])
+
+    async def test_promotes_non_admin_and_does_not_cache_failed_promotion(self):
+        bot_user = SimpleNamespace(id=555, participant=SimpleNamespace())
+        peer = SimpleNamespace(id=9002)
+        client = AsyncMock(side_effect=RuntimeError("no rights"))
+        client.tg_id = 123
+        client.loader = SimpleNamespace(inline=SimpleNamespace(bot_id=555))
+        client.get_participants = AsyncMock(return_value=[bot_user])
+
+        await self.invite(client, peer)
+        client.assert_awaited_once()
+        self.assertNotIn((123, 9002, 555), self.namespace["_verified_inline_invites"])
+
+
+class AssetForumTopicOptimizationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cached_topic_skips_fw_protect_and_get_entity_for_channel(self):
+        channel_cls = type("Channel", (), {})
+        chat_cls = type("Chat", (), {})
+        topic_cls = type("ForumTopic", (), {})
+        deleted_cls = type("ForumTopicDeleted", (), {})
+
+        fw_protect = AsyncMock()
+        namespace = {
+            "CustomTelegramClient": object,
+            "hints": SimpleNamespace(Entity=object),
+            "Channel": channel_cls,
+            "Chat": chat_cls,
+            "ForumTopic": topic_cls,
+            "ForumTopicDeleted": deleted_cls,
+            "CreateForumTopicRequest": Mock(),
+            "GetForumTopicsRequest": Mock(),
+            "GetForumTopicsByIDRequest": Mock(
+                side_effect=lambda peer, topics: ("get_by_id", peer, topics)
+            ),
+            "fw_protect": fw_protect,
+            "invite_inline_bot": AsyncMock(),
+            "logger": Mock(),
+        }
+        asset_forum_topic = load_definition(
+            "heroku/utils/entity.py", "asset_forum_topic", namespace
+        )
+
+        channel = channel_cls()
+        channel.id = 42
+        channel.title = "ratko-userbot"
+
+        expected_topic = topic_cls()
+        expected_topic.id = 7
+        client = AsyncMock(return_value=SimpleNamespace(topics=[expected_topic]))
+        client.get_entity = AsyncMock(
+            side_effect=AssertionError("get_entity should be skipped for Channel")
+        )
+        db = SimpleNamespace(
+            pointer=lambda o, k, d=None: {"ratko-userbot": {"Assets": 7}}
+        )
+
+        result = await asset_forum_topic(client, db, channel, "Assets")
+        self.assertIs(result, expected_topic)
+        client.get_entity.assert_not_awaited()
+        fw_protect.assert_not_awaited()
+        client.assert_awaited_once()
+
+
+class RegisterSecretsIterativeTest(unittest.TestCase):
+    def setUp(self):
+        self.namespace = {
+            "base64": base64,
+            "html": html,
+            "quote": quote,
+            "re": re,
+        }
+        for name in (
+            "_secrets",
+            "_secrets_sorted",
+            "_secret_names",
+            "_PRIVATE_KEY_RE",
+            "_BOT_LIKE_TOKEN_RE",
+            "_API_TOKEN_RE",
+            "_AUTH_HEADER_RE",
+            "_URL_CREDENTIALS_RE",
+            "_KEY_VALUE_SECRET_RE",
+            "register_secret",
+            "register_secrets",
+            "redact",
+        ):
+            load_definition("heroku/_internal.py", name, self.namespace)
+
+    def test_iterative_register_secrets_handles_nested_primitives_and_sorts_once(self):
+        payload = {
+            "mod": {
+                "big_list": list(range(10000)) + ["plain"] * 1000,
+                12345: "non-string-key-value",
+                "nested": [
+                    {"api_token": "super-secret-token-123"},
+                    {"credentials": ["nested-pass-456", {"inner": "user:pass-789"}]},
+                ],
+            },
+            "redis_url": "redis://secret-host-value",
+        }
+        self.namespace["register_secrets"](payload)
+        redact = self.namespace["redact"]
+        self.assertEqual(redact("leak super-secret-token-123"), "leak [REDACTED]")
+        self.assertEqual(redact("leak nested-pass-456"), "leak [REDACTED]")
+        self.assertEqual(redact("leak user:pass-789"), "leak [REDACTED]")
+        self.assertEqual(redact("leak redis://secret-host-value"), "leak [REDACTED]")
+        self.assertEqual(
+            self.namespace["_secrets_sorted"],
+            sorted(self.namespace["_secrets"], key=len, reverse=True),
+        )
+
+    def test_cyclic_containers_and_enum_tuple_keys_are_handled_safely(self):
+        class SecretKey(enum.Enum):
+            API_TOKEN = 1
+
+        class StrSecretKey(str, enum.Enum):
+            API_TOKEN = "plain_name"
+
+        cyclic_list = ["nested-cycle-secret-999"]
+        cyclic_list.append(cyclic_list)
+
+        cyclic_dict = {
+            SecretKey.API_TOKEN: "enum-secret-value-111",
+            StrSecretKey.API_TOKEN: "strenum-secret-value-333",
+            ("ns", "password"): "tuple-secret-value-222",
+            "credentials": cyclic_list,
+        }
+        cyclic_dict["self"] = cyclic_dict
+
+        self.namespace["register_secrets"](cyclic_dict)
+        redact = self.namespace["redact"]
+        self.assertEqual(redact("leak enum-secret-value-111"), "leak [REDACTED]")
+        self.assertEqual(redact("leak strenum-secret-value-333"), "leak [REDACTED]")
+        self.assertEqual(redact("leak tuple-secret-value-222"), "leak [REDACTED]")
+        self.assertEqual(redact("leak nested-cycle-secret-999"), "leak [REDACTED]")
+
+
+class LazyCoreImportsTest(unittest.TestCase):
+    def test_lazy_modules_have_no_eager_heavy_top_level_imports(self):
+        forbidden = {
+            "heroku/utils/git.py": {"git"},
+            "heroku/validators.py": {"emoji", "grapheme"},
+            "heroku/utils/entity.py": {"emoji", "requests"},
+            "heroku/utils/messages.py": {"grapheme"},
+            "heroku/modules/translate.py": {"deep_translator"},
+            "heroku/modules/updater.py": {"aiohttp", "git"},
+            "heroku/modules/heroku_info.py": {"psutil", "requests"},
+            "heroku/modules/loader.py": {"requests"},
+        }
+        for rel_path, blocked in forbidden.items():
+            tree = ast.parse((ROOT / rel_path).read_text())
+            top_level_imports = set()
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    top_level_imports.update(a.name.split(".")[0] for a in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top_level_imports.add(node.module.split(".")[0])
+            self.assertEqual(
+                top_level_imports & blocked,
+                set(),
+                f"{rel_path} eagerly imports {top_level_imports & blocked}",
+            )
+
+    def test_validators_allowed_emojis_getattr_and_remove_emoji_lazy(self):
+        ns = {}
+        load_definition("heroku/validators.py", "_ALLOWED_EMOJIS", ns)
+        load_definition("heroku/validators.py", "_get_allowed_emojis", ns)
+        getattr_fn = load_definition("heroku/validators.py", "__getattr__", ns)
+        allowed = getattr_fn("ALLOWED_EMOJIS")
+        self.assertIsInstance(allowed, set)
+        self.assertIn("🚀", allowed)
+        with self.assertRaises(AttributeError):
+            getattr_fn("DOES_NOT_EXIST")
+
+        entity_ns = {}
+        load_definition("heroku/utils/entity.py", "_EMOJI_DELETE_TABLE", entity_ns)
+        load_definition("heroku/utils/entity.py", "_get_emoji_delete_table", entity_ns)
+        remove_emoji = load_definition("heroku/utils/entity.py", "remove_emoji", entity_ns)
+        self.assertEqual(remove_emoji("plain ascii"), "plain ascii")
+        self.assertIsNone(entity_ns["_EMOJI_DELETE_TABLE"])
+        self.assertEqual(remove_emoji("hi 🚀"), "hi ")
+        self.assertIsNotNone(entity_ns["_EMOJI_DELETE_TABLE"])
+        self.assertEqual(remove_emoji(["a", "🚀", "b"]), "ab")
+
+    def test_subprocess_import_does_not_eagerly_load_lazy_dependencies(self):
+        env = os.environ.copy()
+        env["RATKO_NO_GIT"] = "1"
+        env["PYTHONPATH"] = str(ROOT)
+        code = (
+            "import sys\n"
+            "sys.argv = [sys.argv[0]]\n"
+            "import heroku.main\n"
+            "import heroku.utils.git\n"
+            "import heroku.validators\n"
+            "import heroku.utils.entity\n"
+            "import heroku.modules.translate\n"
+            "import heroku.modules.updater\n"
+            "import heroku.modules.heroku_info\n"
+            "import heroku.modules.loader\n"
+            "loaded = [m for m in ('git', 'emoji', 'requests', 'psutil', 'deep_translator', 'aiohttp') if m in sys.modules]\n"
+            "assert not loaded, f'Eagerly imported: {loaded}'\n"
+            "assert '🚀' in heroku.validators.ALLOWED_EMOJIS\n"
+            "assert 'emoji' in sys.modules\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
 
 
 if __name__ == "__main__":

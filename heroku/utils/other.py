@@ -12,6 +12,7 @@ import logging
 import secrets
 import signal
 import sys
+import time
 import typing
 import warnings
 
@@ -22,6 +23,8 @@ from herokutl.tl.functions.channels import (
     InviteToChannelRequest,
 )
 from herokutl.tl.types import (
+    ChannelParticipantAdmin,
+    ChannelParticipantCreator,
     ChatAdminRights,
 )
 
@@ -64,23 +67,67 @@ def rand(size: int, /) -> str:
     )
 
 
+_VERIFIED_INLINE_INVITES_TTL = 300.0
+_VERIFIED_INLINE_INVITES_MAX = 256
+_verified_inline_invites: dict[tuple[int, int, int], float] = {}
+
+
+def _normalize_invite_peer_id(peer: typing.Any) -> int:
+    raw_id = None
+    if isinstance(peer, int) and not isinstance(peer, bool):
+        raw_id = peer
+    else:
+        for attr in ("channel_id", "chat_id", "user_id", "id"):
+            val = getattr(peer, attr, None)
+            if isinstance(val, int) and not isinstance(val, bool) and val:
+                raw_id = val
+                break
+    if not raw_id:
+        return 0
+    text = str(raw_id)
+    if text.startswith("-100") and len(text) > 4:
+        return int(text[4:])
+    return abs(raw_id)
+
+
 async def invite_inline_bot(
     client: CustomTelegramClient,
     peer: hints.EntityLike,
+    *,
+    force: bool = False,
 ) -> None:
     """
     Invites inline bot to a chat
     :param client: Client to use
     :param peer: Peer to invite bot to
+    :param force: Bypass recent verification cache
     :return: None
     :raise RuntimeError: If error occurred while inviting bot
     """
 
-    bot_id = client.loader.inline.bot_id
-    if not any(
-        participant.id == bot_id
-        for participant in await client.get_participants(peer, limit=100)
-    ):
+    inline = getattr(getattr(client, "loader", None), "inline", None)
+    bot_id = getattr(inline, "bot_id", None)
+    if not bot_id:
+        return
+
+    tg_id = getattr(client, "tg_id", 0) or 0
+    peer_id = _normalize_invite_peer_id(peer)
+    cache_key = (tg_id, peer_id, bot_id) if (tg_id and peer_id and bot_id) else None
+    now = time.monotonic()
+    if cache_key is not None and not force:
+        cached_at = _verified_inline_invites.get(cache_key)
+        if cached_at is not None:
+            if now - cached_at < _VERIFIED_INLINE_INVITES_TTL:
+                return
+            _verified_inline_invites.pop(cache_key, None)
+
+    participants = await client.get_participants(peer, limit=100)
+    bot_participant = next(
+        (participant for participant in participants if participant.id == bot_id),
+        None,
+    )
+    invited = False
+    if bot_participant is None:
         try:
             await client(InviteToChannelRequest(peer, [bot_id]))
         except Exception as e:
@@ -88,16 +135,55 @@ async def invite_inline_bot(
                 "Can't invite inline bot to the asset chat, "
                 f"which is required by module: {e}"
             ) from e
+        invited = True
 
-    with contextlib.suppress(Exception):
-        await client(
-            EditAdminRequest(
-                channel=peer,
-                user_id=bot_id,
-                admin_rights=ChatAdminRights(ban_users=True),
-                rank="Ratko",
+    participant_info = getattr(bot_participant, "participant", None)
+    already_admin = not invited and (
+        isinstance(participant_info, ChannelParticipantCreator)
+        or (
+            isinstance(participant_info, ChannelParticipantAdmin)
+            and bool(
+                getattr(
+                    getattr(participant_info, "admin_rights", None),
+                    "ban_users",
+                    False,
+                )
             )
         )
+    )
+
+    promoted_ok = already_admin
+    if not already_admin:
+        try:
+            await client(
+                EditAdminRequest(
+                    channel=peer,
+                    user_id=bot_id,
+                    admin_rights=ChatAdminRights(ban_users=True),
+                    rank="Ratko",
+                )
+            )
+            promoted_ok = True
+        except Exception:
+            promoted_ok = False
+
+    if promoted_ok and cache_key is not None:
+        recorded_at = time.monotonic()
+        if len(_verified_inline_invites) >= _VERIFIED_INLINE_INVITES_MAX:
+            expired = [
+                k
+                for k, ts in _verified_inline_invites.items()
+                if recorded_at - ts >= _VERIFIED_INLINE_INVITES_TTL
+            ]
+            for k in expired:
+                _verified_inline_invites.pop(k, None)
+            while len(_verified_inline_invites) >= _VERIFIED_INLINE_INVITES_MAX:
+                oldest_key = min(
+                    _verified_inline_invites,
+                    key=_verified_inline_invites.__getitem__,
+                )
+                _verified_inline_invites.pop(oldest_key, None)
+        _verified_inline_invites[cache_key] = recorded_at
 
 
 def run_sync(func, *args, **kwargs):

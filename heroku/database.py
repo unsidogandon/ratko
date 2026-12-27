@@ -33,7 +33,7 @@ except ImportError:
     redis = None
 
 from herokutl.tl.functions.channels import EditTitleRequest
-from herokutl.tl.types import Message, User
+from herokutl.tl.types import Channel, Message, PeerChannel, User
 
 from . import main, utils
 from ._internal import (
@@ -132,6 +132,7 @@ class Database(dict):
         self._full_sync_needed: bool = False
         self._wal_chmodded: bool = False
         self._replace_corrupt_on_save: bool = False
+        self._content_channel_cache: typing.Any = None
 
         register_exit_flusher(self._flush_pending)
 
@@ -232,6 +233,7 @@ class Database(dict):
 
     def close(self) -> None:
         """Checkpoint WAL and close the local SQLite connection if open."""
+        self._content_channel_cache = None
         with self._get_sqlite_lock():
             conn = getattr(self, "_conn", None)
             if conn is None:
@@ -837,37 +839,110 @@ class Database(dict):
 
         return content_channel
 
-    async def ensure_content_channel(self):
-        content_channel = None
-        existing_channel_id = self.get("heroku.forums", "channel_id", None)
-        titled_channel = None
+    @staticmethod
+    def _normalize_channel_id(channel_id: typing.Any) -> int | None:
+        if isinstance(channel_id, bool) or channel_id is None:
+            return None
+        try:
+            cid = int(channel_id)
+        except (TypeError, ValueError):
+            return None
+        if cid == 0:
+            return None
+        text = str(cid)
+        if text.startswith("-100") and len(text) > 4:
+            cid = int(text[4:])
+        elif cid < 0:
+            cid = -cid
+        return cid or None
 
-        async for dialog in self._client.iter_dialogs():
-            dialog_id = getattr(dialog.entity, "id", None)
-            dialog_title = (dialog.title or "").lower()
-            if existing_channel_id and dialog_id == existing_channel_id:
-                if not await utils.is_private_asset_channel(
-                    self._client, dialog.entity, allow_participants=True
+    async def ensure_content_channel(self, force: bool = False):
+        existing_channel_id = self.get("heroku.forums", "channel_id", None)
+        normalized_existing_id = self._normalize_channel_id(existing_channel_id)
+        if force:
+            self._content_channel_cache = None
+        else:
+            cached_channel = getattr(self, "_content_channel_cache", None)
+            if (
+                normalized_existing_id
+                and cached_channel is not None
+                and getattr(cached_channel, "id", None) == normalized_existing_id
+            ):
+                inline = getattr(self._client, "heroku_inline", None)
+                if getattr(inline, "init_complete", False):
+                    await utils.invite_inline_bot(self._client, cached_channel)
+                return cached_channel
+
+        content_channel = None
+        titled_channel = None
+        invalid_existing_id = False
+
+        if normalized_existing_id:
+            try:
+                candidate = await self._client.get_entity(
+                    PeerChannel(normalized_existing_id)
+                )
+            except Exception:
+                candidate = None
+
+            if candidate is not None:
+                if not isinstance(candidate, Channel):
+                    candidate = None
+                elif getattr(candidate, "left", False):
+                    invalid_existing_id = True
+                    logger.warning(
+                        "Saved content channel ID %s was left; resetting it",
+                        existing_channel_id,
+                    )
+                elif await utils.is_private_asset_channel(
+                    self._client, candidate, allow_participants=True
                 ):
+                    content_channel = candidate
+                    logger.debug(
+                        "Found existing content channel with ID %s in database",
+                        normalized_existing_id,
+                    )
+                else:
+                    invalid_existing_id = True
                     logger.warning(
                         "Saved content channel ID %s is not a private asset "
                         "channel; resetting it",
                         existing_channel_id,
                     )
-                    continue
-                content_channel = dialog.entity
-                logger.debug(
-                    "Found existing content channel with ID %s in database",
-                    existing_channel_id,
-                )
-                break
-            if dialog_title in {
-                CONTENT_CHANNEL_TITLE,
-                LEGACY_CONTENT_CHANNEL_TITLE,
-            } and await utils.is_private_asset_channel(
-                self._client, dialog.entity, allow_participants=True
-            ):
-                titled_channel = dialog.entity
+
+        if content_channel is None:
+            async for dialog in self._client.iter_dialogs():
+                dialog_id = getattr(dialog.entity, "id", None)
+                dialog_title = (dialog.title or "").lower()
+                if normalized_existing_id and dialog_id == normalized_existing_id:
+                    if invalid_existing_id:
+                        continue
+                    if (
+                        not isinstance(dialog.entity, Channel)
+                        or getattr(dialog.entity, "left", False)
+                        or not await utils.is_private_asset_channel(
+                            self._client, dialog.entity, allow_participants=True
+                        )
+                    ):
+                        logger.warning(
+                            "Saved content channel ID %s is not a private asset "
+                            "channel; resetting it",
+                            existing_channel_id,
+                        )
+                        continue
+                    content_channel = dialog.entity
+                    logger.debug(
+                        "Found existing content channel with ID %s in database",
+                        normalized_existing_id,
+                    )
+                    break
+                if dialog_title in {
+                    CONTENT_CHANNEL_TITLE,
+                    LEGACY_CONTENT_CHANNEL_TITLE,
+                } and await utils.is_private_asset_channel(
+                    self._client, dialog.entity, allow_participants=True
+                ):
+                    titled_channel = dialog.entity
 
         if not content_channel and titled_channel:
             content_channel = titled_channel
@@ -914,6 +989,7 @@ class Database(dict):
         content_channel_id = int(content_channel.id)
         self.set("heroku.forums", "channel_id", content_channel_id)
         self.set("heroku.forums", "forum_id", content_channel_id)
+        self._content_channel_cache = content_channel
 
         inline = getattr(self._client, "heroku_inline", None)
         if getattr(inline, "init_complete", False):
@@ -1979,6 +2055,7 @@ class Database(dict):
         super().clear()
         self._dirty_keys.clear()
         self._full_sync_needed = True
+        self._content_channel_cache = None
 
     def update(self, *args, **kwargs) -> None:
         items = dict(*args, **kwargs)

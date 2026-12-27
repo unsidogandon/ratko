@@ -26,9 +26,6 @@ import time
 import typing
 from pathlib import Path
 
-import aiohttp
-import git
-from git import GitCommandError, Repo
 from herokutl.errors.rpcerrorlist import MessageNotModifiedError
 from herokutl.tl.functions.messages import (
     GetDialogFiltersRequest,
@@ -174,6 +171,8 @@ class UpdaterMod(loader.Module):
     def _get_update_state(
         self, branch: str | None = None
     ) -> tuple[str, str, str | typing.Literal[False]]:
+        import git
+
         branch = branch if branch is not None else self.config["GIT_BRANCH"]
         target_ref = f"origin/{branch}"
         with git.Repo() as repo:
@@ -225,6 +224,8 @@ class UpdaterMod(loader.Module):
         if NO_GIT:
             return ""
         try:
+            import git
+
             with git.Repo() as repo:
                 return next(repo.iter_commits(self._target_ref, max_count=1)).hexsha
         except Exception:
@@ -264,6 +265,8 @@ class UpdaterMod(loader.Module):
                 manual_update = True
             else:
                 try:
+                    import aiohttp
+
                     async with aiohttp.ClientSession() as session:
                         if not self._github_api_url:
                             raise RuntimeError("Automatic major updates require GitHub")
@@ -525,6 +528,8 @@ class UpdaterMod(loader.Module):
 
     async def download_common(self):
         def _sync():
+            from git import GitCommandError, Repo
+
             repo_root = Path(version.__file__).resolve().parent.parent
             with Repo(repo_root) as repo:
                 if repo.is_dirty(untracked_files=False):
@@ -652,6 +657,8 @@ class UpdaterMod(loader.Module):
             )
             return
         try:
+            import git
+
             args = utils.get_args_raw(message)
             current = utils.get_git_hash() or ""
             with git.Repo() as repo:
@@ -737,14 +744,20 @@ class UpdaterMod(loader.Module):
             self.config["GIT_ORIGIN_URL"] = version.REPO_URL
 
         if not NO_GIT:
-            try:
+            target_url = self.config["GIT_ORIGIN_URL"]
+
+            def _sync_origin():
+                import git
+
                 with git.Repo() as repo:
                     origin = repo.remote("origin")
-                    target_url = self.config["GIT_ORIGIN_URL"]
                     if origin.url.rstrip("/").removesuffix(".git") != target_url.rstrip(
                         "/"
                     ).removesuffix(".git"):
                         origin.set_url(target_url)
+
+            try:
+                await utils.run_sync(_sync_origin)
             except Exception as e:
                 raise loader.LoadError("Can't load due to repo init error") from e
 

@@ -8,7 +8,6 @@ import logging
 import subprocess
 from typing import Literal
 
-import git
 import herokutl
 
 from .. import version
@@ -44,6 +43,8 @@ def get_git_hash() -> str | Literal[False]:
     if _is_no_git():
         return False
     try:
+        import git
+
         with git.Repo() as repo:
             return repo.head.commit.hexsha
     except Exception:
@@ -106,6 +107,8 @@ def get_last_commit_message() -> str:
     if _is_no_git():
         return "Unknown"
     try:
+        import git
+
         with git.Repo() as repo:
             message = repo.head.commit.message
             if isinstance(message, bytes):
@@ -123,6 +126,8 @@ def get_commit_count() -> int:
     if _is_no_git():
         return 0
     try:
+        import git
+
         with git.Repo() as repo:
             return len(list(repo.iter_commits()))
     except Exception:
@@ -132,6 +137,8 @@ def get_commit_count() -> int:
 def is_up_to_date():
     if _is_no_git():
         return True
+    import git
+
     with git.Repo(search_parent_directories=True) as repo:
         diff = any(
             repo.iter_commits(f"HEAD..origin/{version.DEFAULT_BRANCH}", max_count=1)

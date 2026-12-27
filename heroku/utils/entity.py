@@ -15,9 +15,7 @@ import time
 import typing
 from urllib.parse import urlparse
 
-import emoji
 import herokutl
-import requests
 from herokutl import hints
 from herokutl.tl.custom.message import Message
 from herokutl.tl.functions.account import UpdateNotifySettingsRequest
@@ -33,6 +31,7 @@ from herokutl.tl.functions.messages import (
 )
 from herokutl.tl.types import (
     Channel,
+    Chat,
     ForumTopic,
     ForumTopicDeleted,
     InputPeerNotifySettings,
@@ -158,7 +157,18 @@ def get_entity_url(
     )
 
 
-_EMOJI_DELETE_TABLE = {ord(c): None for c in emoji.EMOJI_DATA if len(c) == 1}
+_EMOJI_DELETE_TABLE: dict[int, None] | None = None
+
+
+def _get_emoji_delete_table() -> dict[int, None]:
+    global _EMOJI_DELETE_TABLE
+    if _EMOJI_DELETE_TABLE is None:
+        import emoji
+
+        _EMOJI_DELETE_TABLE = {
+            ord(c): None for c in emoji.EMOJI_DATA if len(c) == 1
+        }
+    return _EMOJI_DELETE_TABLE
 
 
 def remove_emoji(text: str) -> str:
@@ -168,7 +178,9 @@ def remove_emoji(text: str) -> str:
     if isinstance(text, str):
         if text.isascii():
             return text
-        return text.translate(_EMOJI_DELETE_TABLE)
+        return text.translate(_get_emoji_delete_table())
+
+    import emoji
 
     emoji_set = {c for c in text if c in emoji.EMOJI_DATA}
     if not emoji_set:
@@ -315,7 +327,7 @@ async def asset_channel(
                     )
                 ):
                     await fw_protect()
-                    await invite_inline_bot(client, d.entity)
+                    await invite_inline_bot(client, d.entity, force=True)
 
             return d.entity, False
 
@@ -399,7 +411,11 @@ async def asset_forum_topic(
     icon_emoji_id: int | None = None,
     invite_bot: bool = False,
 ) -> ForumTopic:
-    entity = await client.get_entity(peer)
+    entity = (
+        peer
+        if isinstance(peer, (Channel, Chat))
+        else await client.get_entity(peer)
+    )
 
     if not isinstance(entity, Channel):
         raise TypeError(
@@ -437,6 +453,12 @@ async def asset_forum_topic(
 
     forums_cache = db.pointer("heroku.forums", "forums_cache", {})
 
+    def _save_topic_id(topic_title: str, tid: int) -> None:
+        cache = db.pointer("heroku.forums", "forums_cache", {})
+        channel_topics = dict(cache.get(entity.title) or {})
+        channel_topics[topic_title] = tid
+        cache[entity.title] = channel_topics
+
     async def _search_topic(topic_title: str) -> int | None:
         result = await client(
             GetForumTopicsRequest(
@@ -450,14 +472,13 @@ async def asset_forum_topic(
         await fw_protect()
         for found_topic in result.topics:
             if found_topic.title == topic_title:
-                forums_cache.setdefault(entity.title, {})[topic_title] = found_topic.id
+                _save_topic_id(topic_title, found_topic.id)
                 return found_topic.id
         return None
 
     if topic_id := forums_cache.get(entity.title, {}).get(title) or await _search_topic(
         title
     ):
-        await fw_protect()
         new_topic = await client(
             GetForumTopicsByIDRequest(peer=entity, topics=[topic_id])
         )
@@ -469,12 +490,12 @@ async def asset_forum_topic(
             )
             await fw_protect()
             new_topic = await create_topic()
-            forums_cache[entity.title][title] = new_topic.id
+            _save_topic_id(title, new_topic.id)
 
     else:
         await fw_protect()
         new_topic = await create_topic()
-        forums_cache.setdefault(entity.title, {})[title] = new_topic.id
+        _save_topic_id(title, new_topic.id)
 
     if invite_bot:
         await fw_protect()
@@ -483,7 +504,7 @@ async def asset_forum_topic(
             for p in await client.get_participants(entity, limit=20)
         ):
             await fw_protect()
-            await invite_inline_bot(client, entity)
+            await invite_inline_bot(client, entity, force=True)
 
     return new_topic
 
@@ -531,6 +552,8 @@ async def set_avatar(
     :return: True if avatar was set, False otherwise
     """
     if isinstance(avatar, str) and check_url(avatar):
+        import requests
+
         f = (
             await run_sync(
                 requests.get,

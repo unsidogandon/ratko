@@ -10,6 +10,7 @@
 # You can redistribute it and/or modify it under the terms of the GNU AGPLv3
 # 🔑 https://www.gnu.org/licenses/agpl-3.0.html
 
+import asyncio
 import logging
 import re
 
@@ -48,10 +49,13 @@ class Quickstart(loader.Module):
             existing_forum_id = self.db.get("heroku.forums", "forum_id", None)
 
             if existing_forum_id:
-                try:
-                    forum_entity = await self.client.get_entity(existing_forum_id)
-                except Exception:
-                    forum_entity = None
+                if existing_forum_id == getattr(content_channel, "id", None):
+                    forum_entity = content_channel
+                else:
+                    try:
+                        forum_entity = await self.client.get_entity(existing_forum_id)
+                    except Exception:
+                        forum_entity = None
 
             if not forum_entity:
                 try:
@@ -90,12 +94,16 @@ class Quickstart(loader.Module):
                 ),
             ]
 
-            for topic_title, topic_desc, emoji_id in required_topics:
+            target_peer = forum_entity or content_channel
+
+            async def _ensure_topic(
+                topic_title: str, topic_desc: str, emoji_id: int
+            ) -> None:
                 try:
                     await utils.asset_forum_topic(
                         client=self.client,
                         db=self.db,
-                        peer=forum_entity.id if forum_entity else content_channel.id,
+                        peer=target_peer,
                         title=topic_title,
                         description=topic_desc,
                         icon_emoji_id=emoji_id,
@@ -103,6 +111,13 @@ class Quickstart(loader.Module):
                     logger.debug(f"Created or verified topic '{topic_title}'")
                 except Exception:
                     logger.exception(f"Failed to create/verify topic '{topic_title}'")
+
+            await asyncio.gather(
+                *(
+                    _ensure_topic(topic_title, topic_desc, emoji_id)
+                    for topic_title, topic_desc, emoji_id in required_topics
+                )
+            )
 
             if self.inline.init_complete and self.inline.bot:
                 await utils.invite_inline_bot(self.client, content_channel)

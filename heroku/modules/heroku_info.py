@@ -19,8 +19,6 @@ import time
 from io import BytesIO
 
 import herokutl
-import psutil
-import requests
 
 from herokutl.errors import WebpageMediaEmptyError
 from herokutl.tl.types import Message
@@ -151,6 +149,8 @@ class HerokuInfoMod(loader.Module):
 
     @staticmethod
     def _download_cat(url: str) -> bytes:
+        import requests
+
         with requests.get(url, stream=True, timeout=(5, 20)) as response:
             response.raise_for_status()
 
@@ -250,6 +250,8 @@ class HerokuInfoMod(loader.Module):
             if "error" in swap
             else f"{swap['used']} MB / {swap['total']} MB ({swap['percent']}%)"
         )
+        import psutil
+
         data = {
             "me": me,
             "version": _version,

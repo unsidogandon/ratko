@@ -15,15 +15,27 @@ import re
 import typing
 from collections.abc import Callable
 
-import grapheme
-import emoji
-
 from . import utils
 from .translations import SUPPORTED_LANGUAGES, fmt, translator
 
 ConfigAllowedTypes = typing.Union[tuple, list, str, int, bool, None]
 
-ALLOWED_EMOJIS = set(emoji.EMOJI_DATA.keys())
+_ALLOWED_EMOJIS: set[str] | None = None
+
+
+def _get_allowed_emojis() -> set[str]:
+    global _ALLOWED_EMOJIS
+    if _ALLOWED_EMOJIS is None:
+        import emoji
+
+        _ALLOWED_EMOJIS = set(emoji.EMOJI_DATA.keys())
+    return _ALLOWED_EMOJIS
+
+
+def __getattr__(name: str):
+    if name == "ALLOWED_EMOJIS":
+        return _get_allowed_emojis()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class _LazyDocDict(dict):
@@ -556,27 +568,26 @@ class String(Validator):
     ) -> str:
         if (
             isinstance(length, int)
-            and len(list(grapheme.graphemes(str(value)))) != length
+            or isinstance(min_len, int)
+            or isinstance(max_len, int)
         ):
-            raise ValidationError(
-                f"Passed value ({value}) must be a length of {length}"
-            )
+            import grapheme
 
-        if (
-            isinstance(min_len, int)
-            and len(list(grapheme.graphemes(str(value)))) < min_len
-        ):
-            raise ValidationError(
-                f"Passed value ({value}) must be a length of at least {min_len}"
-            )
+            grapheme_len = len(list(grapheme.graphemes(str(value))))
+            if isinstance(length, int) and grapheme_len != length:
+                raise ValidationError(
+                    f"Passed value ({value}) must be a length of {length}"
+                )
 
-        if (
-            isinstance(max_len, int)
-            and len(list(grapheme.graphemes(str(value)))) > max_len
-        ):
-            raise ValidationError(
-                f"Passed value ({value}) must be a length of up to {max_len}"
-            )
+            if isinstance(min_len, int) and grapheme_len < min_len:
+                raise ValidationError(
+                    f"Passed value ({value}) must be a length of at least {min_len}"
+                )
+
+            if isinstance(max_len, int) and grapheme_len > max_len:
+                raise ValidationError(
+                    f"Passed value ({value}) must be a length of up to {max_len}"
+                )
 
         return str(value)
 
@@ -843,8 +854,11 @@ class Emoji(Validator):
         min_len: int | None,
         max_len: int | None,
     ) -> str:
+        import grapheme
+
         value = str(value)
-        passed_length = len(list(grapheme.graphemes(value)))
+        graphemes = list(grapheme.graphemes(value))
+        passed_length = len(graphemes)
 
         if length is not None and passed_length != length:
             raise ValidationError(f"Passed value ({value}) is not {length} emojis long")
@@ -869,7 +883,8 @@ class Emoji(Validator):
                 f"Passed value ({value}) is not no more than {max_len} emojis long"
             )
 
-        if any(emoji not in ALLOWED_EMOJIS for emoji in grapheme.graphemes(value)):
+        allowed_emojis = _get_allowed_emojis()
+        if any(em not in allowed_emojis for em in graphemes):
             raise ValidationError(
                 f"Passed value ({value}) is not a valid string with emojis"
             )

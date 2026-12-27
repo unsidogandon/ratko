@@ -14,18 +14,31 @@ import asyncio
 import contextlib
 import logging
 
-from deep_translator import GoogleTranslator
-from deep_translator.constants import GOOGLE_LANGUAGES_TO_CODES
 from herokutl.tl.custom import Message
 
 from .. import loader, utils
 
 logger = logging.getLogger(__name__)
 
-LANG_CODES = {
-    code.lower() for code in GOOGLE_LANGUAGES_TO_CODES.values() if len(code) == 2
-} | {"he", "jv", "zh"}
+_LANG_CODES: set[str] | None = None
 GOOGLE_LANG_ALIASES = {"zh": "zh-CN", "he": "iw", "jv": "jw"}
+
+
+def _get_lang_codes() -> set[str]:
+    global _LANG_CODES
+    if _LANG_CODES is None:
+        from deep_translator.constants import GOOGLE_LANGUAGES_TO_CODES
+
+        _LANG_CODES = {
+            code.lower() for code in GOOGLE_LANGUAGES_TO_CODES.values() if len(code) == 2
+        } | {"he", "jv", "zh"}
+    return _LANG_CODES
+
+
+def __getattr__(name: str):
+    if name == "LANG_CODES":
+        return _get_lang_codes()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @loader.tds
@@ -58,6 +71,8 @@ class Translator(loader.Module):
 
         def do_translate():
             if provider == "google":
+                from deep_translator import GoogleTranslator
+
                 google_target = GOOGLE_LANG_ALIASES.get(target_lang, target_lang)
                 return GoogleTranslator(source="auto", target=google_target).translate(
                     text
@@ -76,7 +91,7 @@ class Translator(loader.Module):
             lang = self.strings["language"]
         else:
             lang = args.split(maxsplit=1)[0]
-            if lang.lower() not in LANG_CODES:
+            if lang.lower() not in _get_lang_codes():
                 text = args
                 lang = self.strings["language"]
             else:

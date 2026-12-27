@@ -11,7 +11,6 @@ import logging
 import re
 import typing
 
-import grapheme
 import herokutl
 from herokutl.errors import RPCError, WebpageMediaEmptyError
 from herokutl.tl.types import (
@@ -273,6 +272,8 @@ def smart_split(
                 break
         else:
             search_index = search_end
+
+        import grapheme
 
         if text_offset == 0 or (
             ord(text[text_offset]) < 128 and text[text_offset - 1] != "\r"

@@ -99,16 +99,72 @@ def register_secret(value):
 
 
 def register_secrets(data):
-    """Scan a dict/list recursively and register values of secret-looking keys"""
-    if isinstance(data, dict):
-        for key, value in data.items():
-            if _secret_names.search(str(key)):
-                register_secret(value)
-            elif isinstance(value, (dict, list, tuple)):
-                register_secrets(value)
-    elif isinstance(data, (list, tuple)):
-        for value in data:
-            register_secrets(value)
+    """Scan a dict/list iteratively and register values of secret-looking keys"""
+    if not isinstance(data, (dict, list, tuple)):
+        return
+
+    stack = [data]
+    seen: set[int] = {id(data)}
+    secret_stack = []
+    search = _secret_names.search
+
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            for key, value in current.items():
+                if type(key) is str:
+                    is_secret = bool(search(key))
+                elif key is None or type(key) in (int, float, bool):
+                    is_secret = False
+                else:
+                    is_secret = bool(search(str(key)))
+
+                if is_secret:
+                    secret_stack.append(value)
+                elif isinstance(value, (dict, list, tuple)):
+                    vid = id(value)
+                    if vid not in seen:
+                        seen.add(vid)
+                        stack.append(value)
+        else:
+            for value in current:
+                if isinstance(value, (dict, list, tuple)):
+                    vid = id(value)
+                    if vid not in seen:
+                        seen.add(vid)
+                        stack.append(value)
+
+    if not secret_stack:
+        return
+
+    before = len(_secrets)
+    secret_seen: set[int] = set()
+    while secret_stack:
+        value = secret_stack.pop()
+        if isinstance(value, dict):
+            vid = id(value)
+            if vid not in secret_seen:
+                secret_seen.add(vid)
+                secret_stack.extend(value.values())
+        elif isinstance(value, (list, tuple, set)):
+            vid = id(value)
+            if vid not in secret_seen:
+                secret_seen.add(vid)
+                secret_stack.extend(value)
+        elif (
+            isinstance(value, str)
+            and len(value) >= 4
+            and value.strip()
+            and any(char.isalnum() for char in value)
+            and (len(value) >= 8 or not value.isalnum())
+        ):
+            _secrets.update((value, html.escape(value), quote(value, safe="")))
+            if ":" in value:
+                _secrets.add(base64.b64encode(value.encode()).decode())
+
+    if len(_secrets) != before:
+        global _secrets_sorted
+        _secrets_sorted = sorted(_secrets, key=len, reverse=True)
 
 
 def register_secret_if_named(key, value):
