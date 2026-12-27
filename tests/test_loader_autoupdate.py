@@ -172,7 +172,12 @@ def make_loader_mod(todo, auto_update, secure_boot=False):
     mod.update_modules_in_db = Mock()
     mod._get_modules_to_load = AsyncMock(return_value=todo)
     mod.fully_loaded = False
-    mod.allmodules = Mock(add_alias=Mock(return_value=True))
+    mod.allmodules = Mock(
+        add_alias=Mock(return_value=True),
+        register_external=AsyncMock(return_value=[]),
+        init_external_modules=AsyncMock(),
+        secure_boot=secure_boot,
+    )
     mod._settings = FakeSettings()
 
     def lookup(name):
@@ -1066,6 +1071,7 @@ class AutoUpdateHardeningTest(unittest.IsolatedAsyncioTestCase):
         )
         allmodules = make_modules_registry(db)
         loader_mod = make_real_loader_mod(allmodules, db, auto_update=True)
+        allmodules.modules = [loader_mod]
         downloaded = []
 
         async def fake_download(url, name=None, boot_update=False):
@@ -1083,7 +1089,8 @@ class AutoUpdateHardeningTest(unittest.IsolatedAsyncioTestCase):
             return loader_module.MODULE_LOADING_SUCCESS
 
         loader_mod.download_and_install = fake_download
-        await loader_mod._update_modules()
+        with patch.object(core_loader, "LOADED_MODULES_DIR", self.tmpdir):
+            await loader_mod._update_modules()
 
         self.assertEqual(
             downloaded,
@@ -1155,6 +1162,7 @@ class AutoUpdateHardeningTest(unittest.IsolatedAsyncioTestCase):
         )
         allmodules = make_modules_registry(db)
         loader_mod = make_real_loader_mod(allmodules, db, auto_update=True)
+        allmodules.modules = [loader_mod]
         downloaded = []
 
         async def fake_download(url, name=None, boot_update=False):
@@ -1172,7 +1180,8 @@ class AutoUpdateHardeningTest(unittest.IsolatedAsyncioTestCase):
             return loader_module.MODULE_LOADING_SUCCESS
 
         loader_mod.download_and_install = fake_download
-        await loader_mod._update_modules()
+        with patch.object(core_loader, "LOADED_MODULES_DIR", self.tmpdir):
+            await loader_mod._update_modules()
 
         self.assertEqual(
             downloaded,
@@ -1263,6 +1272,7 @@ class AutoUpdateHardeningTest(unittest.IsolatedAsyncioTestCase):
         loader_mod = make_real_loader_mod(
             allmodules, db, auto_update=True, settings=settings
         )
+        allmodules.modules = [loader_mod]
         attempted = []
 
         async def flaky_download(url, name=None, boot_update=False):
@@ -1273,7 +1283,10 @@ class AutoUpdateHardeningTest(unittest.IsolatedAsyncioTestCase):
 
         loader_mod.download_and_install = flaky_download
 
-        with patch.object(loader_module.logger, "exception"):
+        with (
+            patch.object(core_loader, "LOADED_MODULES_DIR", self.tmpdir),
+            patch.object(loader_module.logger, "exception"),
+        ):
             await loader_mod._update_modules()
 
         self.assertEqual(attempted, ["BrokenMod", "HealthyMod"])
@@ -1553,6 +1566,1047 @@ class LoadModulePointFixesTest(unittest.IsolatedAsyncioTestCase):
                 py_mod = getattr(mod, "__python_module__", None)
                 if py_mod is not None:
                     sys.modules.pop(py_mod.__name__, None)
+
+
+class TwoStageBootAndRaceTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ratko-stage2-races-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+
+    def _cleanup_modules(self, allmodules):
+        for mod in list(getattr(allmodules, "modules", ())):
+            py_mod = getattr(mod, "__python_module__", None)
+            if py_mod is not None:
+                sys.modules.pop(py_mod.__name__, None)
+
+    async def test_secure_boot_skips_register_external_and_remote_updates_and_notifies_updater(self):
+        for via in ("db_flag", "allmodules_flag"):
+            with self.subTest(via=via):
+                db = FakeDB(
+                    {
+                        ("heroku.loader", "secure_boot"): via == "db_flag",
+                        ("LoaderMod", "loaded_modules"): {
+                            "RemoteMod": "https://example.com/remote.py"
+                        },
+                    }
+                )
+                allmodules = make_modules_registry(db, tg_id=77)
+                allmodules.secure_boot = via == "allmodules_flag"
+                updater = SimpleNamespace(full_restart_complete=AsyncMock())
+                loader_mod = make_real_loader_mod(
+                    allmodules, db, auto_update=True, updater=updater
+                )
+                allmodules.modules = [loader_mod]
+                loader_mod.download_and_install = AsyncMock(
+                    return_value=loader_module.MODULE_LOADING_SUCCESS
+                )
+                loader_mod.update_modules_in_db = Mock()
+
+                ext_path = Path(self.tmpdir) / "LocalExtMod_77.py"
+                ext_path.write_text(
+                    "from heroku import loader\n"
+                    "class LocalExtMod(loader.Module):\n"
+                    "    strings = {'name': 'LocalExt'}\n",
+                    encoding="utf-8",
+                )
+
+                reg_spy = AsyncMock(wraps=allmodules.register_external)
+                allmodules.register_external = reg_spy
+
+                with patch.object(core_loader, "LOADED_MODULES_DIR", self.tmpdir):
+                    await loader_mod._update_modules()
+
+                self.addCleanup(self._cleanup_modules, allmodules)
+                reg_spy.assert_not_awaited()
+                loader_mod.download_and_install.assert_not_awaited()
+                loader_mod.update_modules_in_db.assert_not_called()
+                self.assertTrue(loader_mod._secure_boot)
+                self.assertTrue(loader_mod.fully_loaded)
+                self.assertIs(db.get("heroku.loader", "secure_boot"), False)
+                self.assertEqual([m.__class__.__name__ for m in allmodules.modules], ["LoaderMod"])
+                updater.full_restart_complete.assert_awaited_once_with(True)
+
+    async def test_reload_core_skips_register_external_prunes_aliases_and_preserves_externals(self):
+        db = FakeDB(
+            {
+                ("LoaderMod", "loaded_modules"): {
+                    "ExtMod": "https://example.com/ext.py"
+                }
+            }
+        )
+        allmodules = make_modules_registry(db, tg_id=88)
+
+        class ExistingExternalMod(core_loader.Module):
+            strings = {"name": "ExistingExternal"}
+            __origin__ = "<file>"
+
+            @core_loader.command()
+            async def extcmd(self, message):
+                return "ext"
+
+        ext_mod = ExistingExternalMod()
+        ext_mod.allmodules = allmodules
+        ext_mod.internal_init()
+        allmodules.register_commands(ext_mod)
+
+        settings = FakeSettings(
+            aliases={"e": "ext", "dead": "gonecmd arg"}
+        )
+        updater = SimpleNamespace(full_restart_complete=AsyncMock())
+        old_loader = make_real_loader_mod(
+            allmodules, db, auto_update=True, settings=settings, updater=updater
+        )
+        new_loader = make_real_loader_mod(
+            allmodules, db, auto_update=True, settings=settings, updater=updater
+        )
+        allmodules.modules = [old_loader, ext_mod]
+
+        # Disk has another module that MUST NOT be loaded by .reload_core
+        (Path(self.tmpdir) / "DiskOnlyMod_88.py").write_text(
+            "from heroku import loader\n"
+            "class DiskOnlyMod(loader.Module):\n"
+            "    strings = {'name': 'DiskOnly'}\n",
+            encoding="utf-8",
+        )
+
+        reg_ext_spy = AsyncMock(wraps=allmodules.register_external)
+        allmodules.register_external = reg_ext_spy
+
+        async def fake_register_all(no_external=False):
+            self.assertTrue(no_external)
+            allmodules.modules = [new_loader, ext_mod]
+            return [new_loader]
+
+        allmodules.register_all = AsyncMock(side_effect=fake_register_all)
+        allmodules.send_config_one = Mock()
+
+        scheduled = []
+        real_ensure_future = asyncio.ensure_future
+
+        def track(coro):
+            task = real_ensure_future(coro)
+            scheduled.append(task)
+            return task
+
+        with (
+            patch.object(core_loader, "LOADED_MODULES_DIR", self.tmpdir),
+            patch.object(
+                loader_module,
+                "RemoteStorage",
+                lambda client: SimpleNamespace(client=client),
+            ),
+            patch.object(loader_module.asyncio, "ensure_future", side_effect=track),
+        ):
+            count = await old_loader.reload_core()
+            await asyncio.gather(*scheduled)
+
+        self.assertEqual(count, 1)
+        reg_ext_spy.assert_not_awaited()
+        updater.full_restart_complete.assert_not_awaited()
+        self.assertIn(ext_mod, allmodules.modules)
+        self.assertNotIn(
+            "DiskOnlyMod", [m.__class__.__name__ for m in allmodules.modules]
+        )
+        self.assertEqual(allmodules.aliases, {"e": "ext"})
+        self.assertEqual(
+            settings.get("aliases"), {"e": "ext", "dead": "gonecmd arg"}
+        )
+
+    async def test_unloadmod_mid_stage2_before_config_and_during_ready_leaves_zero_zombies(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db, tg_id=51)
+
+        class _HashableClient:
+            tg_id = 51
+            dispatcher = SimpleNamespace(raw_handlers=[])
+            heroku_entity_cache = {}
+            get_entity = AsyncMock()
+            force_get_entity = AsyncMock()
+
+            @staticmethod
+            def list_event_handlers():
+                return []
+
+        allmodules.client = _HashableClient()
+        # Restore real handler registration/unregistration methods to detect any zombies
+        for attr in (
+            "register_watchers",
+            "register_raw_handlers",
+            "register_bot_update_handlers",
+            "unregister_watchers",
+            "unregister_raw_handlers",
+            "unregister_bot_update_handlers",
+            "unregister_inline_stuff",
+            "unregister_event_handlers",
+        ):
+            delattr(allmodules, attr)
+
+        ready_entered = asyncio.Event()
+        release_ready = asyncio.Event()
+        before_config_ready_called = False
+        loop_ticks = []
+
+        class BeforeConfigMod(core_loader.Module):
+            strings = {"name": "BeforeConfig"}
+            __origin__ = "<file>"
+
+            @core_loader.command()
+            async def beforecmd(self, message):
+                return "before"
+
+            @core_loader.watcher()
+            async def before_watcher(self, message):
+                pass
+
+            @core_loader.loop(interval=1, autostart=True)
+            async def before_loop(self):
+                loop_ticks.append("before")
+
+            async def client_ready(self):
+                nonlocal before_config_ready_called
+                before_config_ready_called = True
+
+        class DuringReadyMod(core_loader.Module):
+            strings = {"name": "DuringReady"}
+            __origin__ = "<file>"
+
+            @core_loader.command()
+            async def duringcmd(self, message):
+                return "during"
+
+            @core_loader.watcher()
+            async def during_watcher(self, message):
+                pass
+
+            @core_loader.raw_handler()
+            async def during_raw(self, update):
+                pass
+
+            @core_loader.need_update("message")
+            async def during_bot(self, update):
+                pass
+
+            @core_loader.loop(interval=1, autostart=True)
+            async def during_loop(self):
+                loop_ticks.append("during")
+
+            async def client_ready(self):
+                ready_entered.set()
+                await release_ready.wait()
+
+        class SurvivorMod(core_loader.Module):
+            strings = {"name": "Survivor"}
+            __origin__ = "<file>"
+
+            @core_loader.command()
+            async def survcmd(self, message):
+                return "alive"
+
+        m_before = BeforeConfigMod()
+        m_during = DuringReadyMod()
+        m_surv = SurvivorMod()
+        for m in (m_before, m_during, m_surv):
+            m.name = m.strings["name"]
+            m.allmodules = allmodules
+            m.internal_init()
+        allmodules.modules = [m_before, m_during, m_surv]
+
+        # Simulate .unloadmod BeforeConfigMod BEFORE init_external_modules reaches send_config_one
+        await allmodules.unload_module("BeforeConfigMod")
+
+        init_task = asyncio.create_task(
+            allmodules.init_external_modules([m_before, m_during, m_surv])
+        )
+        await asyncio.wait_for(ready_entered.wait(), timeout=2.0)
+
+        # Simulate .unloadmod DuringReadyMod WHILE DuringReadyMod.client_ready() is suspended
+        await allmodules.unload_module("DuringReadyMod")
+        release_ready.set()
+        await init_task
+
+        self.assertFalse(before_config_ready_called)
+        self.assertEqual([m.__class__.__name__ for m in allmodules.modules], ["SurvivorMod"])
+        self.assertIn("surv", allmodules.commands)
+        self.assertNotIn("before", allmodules.commands)
+        self.assertNotIn("during", allmodules.commands)
+        self.assertEqual(allmodules.watchers, [])
+        self.assertEqual(allmodules.client.dispatcher.raw_handlers, [])
+        allmodules.inline.register_bot_update_handler.assert_not_called()
+        self.assertIsNone(m_before.before_loop._task)
+        self.assertIsNone(m_during.during_loop._task)
+        self.assertEqual(loop_ticks, [])
+
+    async def test_register_external_skips_already_installed_and_deleted_files_mid_stage2(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db, tg_id=61)
+
+        first_src = (
+            "from heroku import loader\n"
+            "class FirstStage2Mod(loader.Module):\n"
+            "    strings = {'name': 'FirstStage2'}\n"
+            "    marker = 'disk-first'\n"
+        )
+        foo_disk_src = (
+            "from heroku import loader\n"
+            "class FooMod(loader.Module):\n"
+            "    strings = {'name': 'Foo'}\n"
+            "    marker = 'stale-disk-foo'\n"
+        )
+        deleted_src = (
+            "from heroku import loader\n"
+            "class DeletedMidStage2Mod(loader.Module):\n"
+            "    strings = {'name': 'DeletedMidStage2'}\n"
+        )
+
+        p_first = Path(self.tmpdir) / "FirstStage2Mod_61.py"
+        p_foo = Path(self.tmpdir) / "FooMod_61.py"
+        p_deleted = Path(self.tmpdir) / "DeletedMidStage2Mod_61.py"
+        p_first.write_text(first_src, encoding="utf-8")
+        p_foo.write_text(foo_disk_src, encoding="utf-8")
+        p_deleted.write_text(deleted_src, encoding="utf-8")
+
+        # User installs a fresh FooMod via .dlmod/.loadmod BEFORE Stage 2 reaches FooMod_61.py
+        class FooMod(core_loader.Module):
+            strings = {"name": "Foo"}
+            __origin__ = "https://example.com/fresh_foo.py"
+            marker = "fresh-user-dlmod"
+
+        user_foo = FooMod()
+        user_foo.allmodules = allmodules
+        user_foo.internal_init()
+
+        real_register_module = allmodules.register_module
+        interleaved = False
+
+        async def interleave_register_module(spec, module_name, origin="<core>", **kwargs):
+            nonlocal interleaved
+            res = await real_register_module(spec, module_name, origin, **kwargs)
+            if not interleaved:
+                interleaved = True
+                # Simulate mid-Stage-2 .dlmod installing fresh FooMod AND .unloadmod deleting DeletedMidStage2Mod
+                allmodules.modules.append(user_foo)
+                p_deleted.unlink(missing_ok=True)
+            return res
+
+        allmodules.register_module = interleave_register_module
+
+        # Force deterministic file order: FirstStage2Mod first so interleave triggers before FooMod & DeletedMidStage2Mod
+        ordered_files = [str(p_first), str(p_foo), str(p_deleted)]
+        with (
+            patch.object(core_loader, "LOADED_MODULES_DIR", self.tmpdir),
+            patch.object(core_loader, "_iter_module_files", return_value=ordered_files),
+        ):
+            loaded = await allmodules.register_external()
+
+        self.addCleanup(self._cleanup_modules, allmodules)
+        self.assertEqual([m.__class__.__name__ for m in loaded], ["FirstStage2Mod"])
+        self.assertEqual(
+            [m.__class__.__name__ for m in allmodules.modules],
+            ["FirstStage2Mod", "FooMod"],
+        )
+        # User's freshly installed FooMod was NOT overwritten by FooMod_61.py!
+        foo_inst = next(m for m in allmodules.modules if m.__class__.__name__ == "FooMod")
+        self.assertIs(foo_inst, user_foo)
+        self.assertEqual(foo_inst.marker, "fresh-user-dlmod")
+
+    async def test_init_external_modules_isolates_config_failure_and_readies_others(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db, tg_id=62)
+
+        unloaded_broken = False
+        healthy_ready = False
+
+        class BrokenCfgMod(core_loader.Module):
+            strings = {"name": "BrokenCfg"}
+            __origin__ = "<file>"
+
+            def config_complete(self):
+                raise RuntimeError("bad config")
+
+            async def on_unload(self):
+                nonlocal unloaded_broken
+                unloaded_broken = True
+
+            @core_loader.command()
+            async def brokencmd(self, message):
+                return "broken"
+
+        class HealthyExtMod(core_loader.Module):
+            strings = {"name": "HealthyExt"}
+            __origin__ = "<file>"
+
+            async def client_ready(self):
+                nonlocal healthy_ready
+                healthy_ready = True
+
+            @core_loader.command()
+            async def healthycmd(self, message):
+                return "healthy"
+
+        m_broken = BrokenCfgMod()
+        m_healthy = HealthyExtMod()
+        for m in (m_broken, m_healthy):
+            m.allmodules = allmodules
+            m.internal_init()
+        allmodules.modules = [m_broken, m_healthy]
+
+        with patch.object(core_loader.logger, "exception"):
+            await allmodules.init_external_modules([m_broken, m_healthy])
+
+        self.assertTrue(unloaded_broken)
+        self.assertTrue(getattr(m_broken, "_unloading", False))
+        self.assertNotIn(m_broken, allmodules.modules)
+        self.assertNotIn("broken", allmodules.commands)
+        self.assertTrue(healthy_ready)
+        self.assertIn(m_healthy, allmodules.modules)
+        self.assertIn("healthy", allmodules.commands)
+
+    async def test_dead_loader_unloaded_before_stage2_skips_all_while_mid_stage2_reload_core_finalizes_restart(self):
+        # 1. Unloaded BEFORE Stage 2 starts (while waiting on ready_event):
+        #    must return immediately without Stage 2a, Stage 2b, or full_restart_complete().
+        db_pre = FakeDB(
+            {
+                ("LoaderMod", "loaded_modules"): {
+                    "RemoteMod": "https://example.com/remote.py"
+                }
+            }
+        )
+        allmodules_pre = make_modules_registry(db_pre, tg_id=63)
+        allmodules_pre._ready_event = asyncio.Event()
+        updater_pre = SimpleNamespace(full_restart_complete=AsyncMock())
+        old_pre = make_real_loader_mod(
+            allmodules_pre, db_pre, auto_update=True, updater=updater_pre
+        )
+        new_pre = make_real_loader_mod(
+            allmodules_pre, db_pre, auto_update=True, updater=updater_pre
+        )
+        allmodules_pre.modules = [old_pre]
+        allmodules_pre.register_external = AsyncMock(return_value=[])
+        old_pre.download_and_install = AsyncMock()
+        old_pre.update_modules_in_db = Mock()
+
+        pre_task = asyncio.create_task(old_pre._update_modules())
+        await asyncio.sleep(0)
+        # Unloaded before ready_event fires
+        old_pre._unloading = True
+        allmodules_pre.modules = [new_pre]
+        allmodules_pre._ready_event.set()
+        await pre_task
+
+        allmodules_pre.register_external.assert_not_awaited()
+        old_pre.download_and_install.assert_not_awaited()
+        old_pre.update_modules_in_db.assert_not_called()
+        updater_pre.full_restart_complete.assert_not_awaited()
+        self.assertFalse(old_pre.fully_loaded)
+
+        # 2. Replaced by .reload_core DURING Stage 2a or Stage 2b:
+        #    skips remaining Stage 2b, syncs external aliases on active current_loader,
+        #    marks current_loader.fully_loaded = True, and calls updater.full_restart_complete()
+        #    so Message #1 never gets stuck permanently!
+        for stage in ("stage2a", "stage2b"):
+            with self.subTest(unloaded_during=stage):
+                db = FakeDB(
+                    {
+                        ("LoaderMod", "loaded_modules"): {
+                            "RemoteMod": "https://example.com/remote.py"
+                        }
+                    }
+                )
+                allmodules = make_modules_registry(db, tg_id=63)
+                settings = FakeSettings(
+                    aliases={"ea": "ext --ok", "dead": "missingcmd"}
+                )
+                updater = SimpleNamespace(full_restart_complete=AsyncMock())
+                old_loader = make_real_loader_mod(
+                    allmodules, db, auto_update=True, settings=settings, updater=updater
+                )
+                new_loader = make_real_loader_mod(
+                    allmodules, db, auto_update=True, settings=settings, updater=updater
+                )
+                allmodules.modules = [old_loader]
+                allmodules.aliases["dead"] = "missingcmd"
+
+                class ExtLoadedMod(core_loader.Module):
+                    strings = {"name": "ExtLoaded"}
+                    __origin__ = "<file>"
+
+                    @core_loader.command()
+                    async def extcmd(self, message):
+                        return "ok"
+
+                ext_mod = ExtLoadedMod()
+                ext_mod.name = "ExtLoaded"
+                ext_mod.allmodules = allmodules
+                ext_mod.internal_init()
+
+                async def fake_register_external():
+                    allmodules.modules.append(ext_mod)
+                    allmodules.register_commands(ext_mod)
+                    if stage == "stage2a":
+                        # Simulate .reload_core replacing old_loader mid-Stage-2a
+                        old_loader._unloading = True
+                        allmodules.modules = [new_loader, ext_mod]
+                    return [ext_mod]
+
+                async def fake_init_external(loaded):
+                    pass
+
+                async def fake_download(url, name=None, boot_update=False):
+                    if stage == "stage2b":
+                        # Simulate .reload_core replacing old_loader mid-Stage-2b
+                        old_loader._unloading = True
+                        allmodules.modules = [new_loader, ext_mod]
+                    return loader_module.MODULE_LOADING_SUCCESS
+
+                allmodules.register_external = fake_register_external
+                allmodules.init_external_modules = fake_init_external
+                old_loader.download_and_install = AsyncMock(side_effect=fake_download)
+                old_loader.update_modules_in_db = Mock()
+
+                await old_loader._update_modules()
+
+                self.assertFalse(old_loader.fully_loaded)
+                self.assertTrue(new_loader.fully_loaded)
+                self.assertEqual(allmodules.aliases, {"ea": "ext --ok"})
+                updater.full_restart_complete.assert_awaited_once_with(False)
+                old_loader.update_modules_in_db.assert_not_called()
+                if stage == "stage2a":
+                    old_loader.download_and_install.assert_not_awaited()
+
+    async def test_junk_collector_and_bot_watcher_skip_unready_modules_until_ready(self):
+        from heroku.inline.events import Events
+
+        db = FakeDB()
+        allmodules = make_modules_registry(db, tg_id=70)
+        for attr in (
+            "register_watchers",
+            "register_raw_handlers",
+            "register_bot_update_handlers",
+        ):
+            delattr(allmodules, attr)
+
+        bot_watcher_calls = []
+
+        class PendingExtMod(core_loader.Module):
+            strings = {"name": "PendingExt"}
+            __origin__ = "<file>"
+
+            @core_loader.command()
+            async def pendcmd(self, message):
+                return "ok"
+
+            @core_loader.watcher()
+            async def pend_watcher(self, message):
+                pass
+
+            async def bot_watcher(self, message):
+                bot_watcher_calls.append(message.text)
+
+        mod = PendingExtMod()
+        mod.name = "PendingExt"
+        await allmodules.complete_registration(mod)
+        # Newly registered module starts with _ratko_ready = False
+        self.assertFalse(mod._ratko_ready)
+
+        # Build a minimal Events host for _message_handler
+        class FakeInlineHost(Events):
+            def __init__(self, mods):
+                self._allmodules = mods
+
+            def _bot_message(self, raw):
+                return raw
+
+        inline_host = FakeInlineHost(allmodules)
+        fake_pm = SimpleNamespace(
+            is_private=True,
+            chat=SimpleNamespace(type="private"),
+            text="hello",
+        )
+
+        # Helper to run exactly ONE sweep of _junk_collector
+        async def run_one_junk_sweep():
+            allmodules._tables_dirty = True
+            calls = 0
+
+            async def one_tick_sleep(_delay):
+                nonlocal calls
+                calls += 1
+                if calls >= 2:
+                    raise asyncio.CancelledError
+
+            with patch.object(core_loader.asyncio, "sleep", side_effect=one_tick_sleep):
+                with self.assertRaises(asyncio.CancelledError):
+                    await allmodules._junk_collector()
+
+        # Before send_ready_one: _junk_collector skips unready mod AND bot_watcher is skipped!
+        await run_one_junk_sweep()
+        self.assertNotIn("pend", allmodules.commands)
+        self.assertEqual(allmodules.watchers, [])
+
+        await inline_host._message_handler(fake_pm)
+        self.assertEqual(bot_watcher_calls, [])
+
+        # Complete readiness via send_ready_one -> _ratko_ready becomes True
+        await allmodules.send_ready_one(mod)
+        self.assertTrue(mod._ratko_ready)
+        self.assertIn("pend", allmodules.commands)
+        self.assertEqual(len(allmodules.watchers), 1)
+
+        # After ready: _junk_collector keeps mod's handlers AND bot_watcher runs!
+        await run_one_junk_sweep()
+        self.assertIn("pend", allmodules.commands)
+        self.assertEqual(len(allmodules.watchers), 1)
+
+        await inline_host._message_handler(fake_pm)
+        self.assertEqual(bot_watcher_calls, ["hello"])
+
+        # Unloading mod skips bot_watcher even if _ratko_ready was True
+        mod._unloading = True
+        await inline_host._message_handler(fake_pm)
+        self.assertEqual(bot_watcher_calls, ["hello"])
+
+    async def test_mlcmd_and_help_handle_dict_strings_and_unregistered_commands_safely(self):
+        from heroku.modules import help as help_module
+
+        db = FakeDB()
+        allmodules = make_modules_registry(db, tg_id=71)
+
+        class RawDictMod(core_loader.Module):
+            strings = {"name": "RawDict"}
+            __origin__ = "<file>"
+            __source__ = "# meta developer: @test\nclass RawDictMod: pass\n"
+
+            @core_loader.command()
+            async def unregcmd(self, message):
+                """Unregistered command doc"""
+                return "ok"
+
+        raw_mod = RawDictMod()
+        raw_mod.name = "RawDict"
+        raw_mod.allmodules = allmodules
+        raw_mod.internal_init()
+        loader_mod = make_real_loader_mod(allmodules, db)
+        loader_mod.name = "Loader"
+        loader_mod.fully_loaded = False
+        # Deliberately keep raw_mod.strings as plain dict and do NOT register commands in allmodules.commands
+        self.assertIs(type(raw_mod.strings), dict)
+        allmodules.modules = [loader_mod, raw_mod]
+        allmodules.check_security = AsyncMock(return_value=True)
+
+        # 1. Help.find_aliases + Help.modhelp + Help.help
+        help_mod = object.__new__(help_module.Help)
+        help_mod.allmodules = allmodules
+        help_mod.inline = allmodules.inline
+        help_mod._client = allmodules.client
+        help_mod.client = SimpleNamespace(heroku_me=SimpleNamespace(premium=True))
+        help_mod.lookup = allmodules.lookup
+        help_mod.get_prefix = lambda: "."
+        help_mod.get = lambda key, default=None: [] if key == "hide" else default
+        help_mod.config = {
+            "core_emoji": "•",
+            "plain_emoji": "•",
+            "empty_emoji": "•",
+            "desc_icon": "i",
+            "command_emoji": "•",
+            "banner_url": None,
+            "media_quote": False,
+            "invert_media": False,
+            "show_preview_in_help": False,
+            "rich_mode": False,
+        }
+        help_mod.strings = {
+            "name": "Help",
+            "undoc": "undoc",
+            "developer": "dev {}",
+            "not_exact": "not_exact",
+            "core_notice": "core",
+            "all_header": "mods {} hidden {}",
+            "not_found": "not_found {}",
+            "did_you_mean": "dym {}",
+            "help_lib": "lib {}",
+            "partial_load": "still loading",
+        }
+
+        self.assertEqual(help_mod.find_aliases("unreg"), [])
+        with patch.object(help_module.utils, "answer_with_media_fallback", AsyncMock()) as ans_fb:
+            await help_mod.modhelp(SimpleNamespace(), "RawDict")
+        ans_fb.assert_awaited_once()
+        self.assertIn("RawDict", ans_fb.await_args.args[1])
+
+        with patch.object(help_module.utils, "answer_with_media_fallback", AsyncMock()) as ans_all:
+            await help_mod.help(".help")
+        ans_all.assert_awaited_once()
+        self.assertIn("RawDict", ans_all.await_args.args[1])
+        self.assertIn("still loading", ans_all.await_args.args[1])
+
+        # 2. LoaderMod.mlcmd with raw dict strings does not raise TypeError
+        loader_mod.lookup = allmodules.lookup
+        loader_mod.strings.update(
+            {
+                "args": "args",
+                "ml_load_module": "loading",
+                "404": "404",
+                "no_ml": "no_ml {}",
+                "link": "link {class_name}",
+                "file": "file {class_name}",
+                "not_exact": "",
+            }
+        )
+        fake_py_mod = SimpleNamespace(
+            __loader__=SimpleNamespace(data=b"class RawDictMod: pass\n")
+        )
+        with (
+            patch.object(loader_module.utils, "answer", AsyncMock()) as ml_answer,
+            patch.object(loader_module.inspect, "getmodule", return_value=fake_py_mod),
+        ):
+            await loader_mod.mlcmd(".ml RawDict")
+        self.assertEqual(ml_answer.await_count, 2)
+        self.assertIn("RawDict", ml_answer.await_args_list[-1].args[1])
+
+    async def test_register_external_configures_immediately_before_yielding_to_next_file(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db, tg_id=72)
+        allmodules.translator = SimpleNamespace(
+            load_module_translations=AsyncMock(return_value={}),
+            getkey=lambda key: False,
+            db=db,
+        )
+
+        p1 = Path(self.tmpdir) / "FirstImmMod_72.py"
+        p2 = Path(self.tmpdir) / "BrokenImmMod_72.py"
+        p3 = Path(self.tmpdir) / "ThirdImmMod_72.py"
+
+        p1.write_text(
+            "from heroku import loader\n"
+            "class FirstImmMod(loader.Module):\n"
+            "    strings = {'name': 'FirstImm'}\n"
+            "    def __init__(self):\n"
+            "        self.config_calls = 0\n"
+            "    def config_complete(self):\n"
+            "        self.config_calls += 1\n"
+            "    @loader.command()\n"
+            "    async def firstimm(self, message):\n"
+            "        return '1'\n",
+            encoding="utf-8",
+        )
+        p2.write_text(
+            "from heroku import loader\n"
+            "class BrokenImmMod(loader.Module):\n"
+            "    strings = {'name': 'BrokenImm'}\n"
+            "    def config_complete(self):\n"
+            "        raise RuntimeError('broken cfg')\n",
+            encoding="utf-8",
+        )
+        p3.write_text(
+            "from heroku import loader\n"
+            "class ThirdImmMod(loader.Module):\n"
+            "    strings = {'name': 'ThirdImm'}\n"
+            "    def __init__(self):\n"
+            "        self.config_calls = 0\n"
+            "    def config_complete(self):\n"
+            "        self.config_calls += 1\n"
+            "    @loader.command()\n"
+            "    async def thirdimm(self, message):\n"
+            "        return '3'\n",
+            encoding="utf-8",
+        )
+
+        # Observe module state at every await asyncio.sleep(0) yield between files
+        snapshots = []
+        real_sleep = asyncio.sleep
+
+        async def spy_sleep(delay):
+            snapshots.append(
+                [
+                    (
+                        m.__class__.__name__,
+                        isinstance(m.strings, core_loader.Strings),
+                        getattr(m, "_ratko_configured", False),
+                    )
+                    for m in allmodules.modules
+                ]
+            )
+            await real_sleep(delay)
+
+        ordered = [str(p1), str(p2), str(p3)]
+        with (
+            patch.object(core_loader, "LOADED_MODULES_DIR", self.tmpdir),
+            patch.object(core_loader, "_iter_module_files", return_value=ordered),
+            patch.object(core_loader.asyncio, "sleep", side_effect=spy_sleep),
+            patch.object(core_loader.logger, "exception"),
+        ):
+            loaded = await allmodules.register_external()
+            self.addCleanup(self._cleanup_modules, allmodules)
+            await allmodules.init_external_modules(loaded)
+
+        # At yield #2 (right before BrokenImmMod), FirstImmMod is ALREADY configured!
+        self.assertEqual(snapshots[1], [("FirstImmMod", True, True)])
+        # At yield #3 (right before ThirdImmMod), BrokenImmMod was already removed!
+        self.assertEqual(snapshots[2], [("FirstImmMod", True, True)])
+
+        # BrokenImmMod removed; FirstImmMod & ThirdImmMod configured EXACTLY ONCE and ready
+        self.assertEqual(
+            [m.__class__.__name__ for m in loaded], ["FirstImmMod", "ThirdImmMod"]
+        )
+        self.assertEqual(
+            [m.__class__.__name__ for m in allmodules.modules],
+            ["FirstImmMod", "ThirdImmMod"],
+        )
+        for mod in loaded:
+            self.assertEqual(mod.config_calls, 1)
+            self.assertTrue(mod._ratko_ready)
+        self.assertIn("firstimm", allmodules.commands)
+        self.assertIn("thirdimm", allmodules.commands)
+
+    async def test_skip_existing_handles_mismatched_stem_and_mid_install_requirements_races(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db, tg_id=73)
+        allmodules.translator = SimpleNamespace(
+            load_module_translations=AsyncMock(return_value={}),
+            getkey=lambda key: False,
+            db=db,
+        )
+
+        # 1. Mismatched filename stem: legacy_file_73.py defines RealFooMod, which is already active
+        unloaded_active = False
+
+        class RealFooMod(core_loader.Module):
+            strings = {"name": "RealFoo"}
+            __origin__ = "https://example.com/real_foo.py"
+            marker = "active-user-version"
+
+            async def on_unload(self):
+                nonlocal unloaded_active
+                unloaded_active = True
+
+        active_foo = RealFooMod()
+        active_foo.name = "RealFoo"
+        active_foo.allmodules = allmodules
+        active_foo.internal_init()
+        allmodules.modules = [active_foo]
+
+        legacy_path = Path(self.tmpdir) / "legacy_file_73.py"
+        legacy_path.write_text(
+            "from heroku import loader\n"
+            "class RealFooMod(loader.Module):\n"
+            "    strings = {'name': 'RealFoo'}\n"
+            "    marker = 'stale-legacy-disk'\n",
+            encoding="utf-8",
+        )
+
+        with (
+            patch.object(core_loader, "LOADED_MODULES_DIR", self.tmpdir),
+            patch.object(core_loader, "_iter_module_files", return_value=[str(legacy_path)]),
+        ):
+            loaded1 = await allmodules.register_external()
+
+        self.assertEqual(loaded1, [])
+        self.assertEqual(allmodules.modules, [active_foo])
+        self.assertFalse(unloaded_active)
+        self.assertEqual(active_foo.marker, "active-user-version")
+        self.assertNotIn("heroku.modules.legacy_file_73", sys.modules)
+
+        # 2. Mid-install_requirements race: user installs NeedsPkgMod via .dlmod during pip install
+        class NeedsPkgMod(core_loader.Module):
+            strings = {"name": "NeedsPkg"}
+            __origin__ = "https://example.com/fresh_pkg.py"
+            marker = "fresh-during-pip"
+
+        fresh_pkg_mod = NeedsPkgMod()
+        fresh_pkg_mod.name = "NeedsPkg"
+        fresh_pkg_mod.allmodules = allmodules
+        fresh_pkg_mod.internal_init()
+
+        pkg_flag = {"installed": False}
+        pkg_path = Path(self.tmpdir) / "NeedsPkgMod_73.py"
+        pkg_path.write_text(
+            "# requires: demo-pkg\n"
+            "from heroku import loader\n"
+            "import builtins\n"
+            "if not getattr(builtins, '_ratko_test_pkg_ready', False):\n"
+            "    raise ModuleNotFoundError('missing', name='demo_pkg')\n"
+            "class NeedsPkgMod(loader.Module):\n"
+            "    strings = {'name': 'NeedsPkg'}\n"
+            "    marker = 'stale-pip-disk'\n",
+            encoding="utf-8",
+        )
+
+        async def fake_install_reqs_race_install(reqs):
+            # User runs .dlmod NeedsPkgMod while pip install is running
+            allmodules.modules.append(fresh_pkg_mod)
+            pkg_flag["installed"] = True
+            __import__("builtins")._ratko_test_pkg_ready = True
+            return True
+
+        fake_loader = SimpleNamespace(
+            install_requirements=AsyncMock(side_effect=fake_install_reqs_race_install)
+        )
+        orig_lookup = allmodules.lookup
+        allmodules.lookup = lambda name: fake_loader if name == "LoaderMod" else orig_lookup(name)
+        try:
+            with (
+                patch.object(core_loader, "LOADED_MODULES_DIR", self.tmpdir),
+                patch.object(core_loader, "_iter_module_files", return_value=[str(pkg_path)]),
+            ):
+                loaded2 = await allmodules.register_external()
+        finally:
+            allmodules.lookup = orig_lookup
+            if hasattr(__import__("builtins"), "_ratko_test_pkg_ready"):
+                delattr(__import__("builtins"), "_ratko_test_pkg_ready")
+
+        self.assertEqual(loaded2, [])
+        self.assertIn(fresh_pkg_mod, allmodules.modules)
+        self.assertEqual(
+            [m for m in allmodules.modules if m.__class__.__name__ == "NeedsPkgMod"],
+            [fresh_pkg_mod],
+        )
+        self.assertNotIn("heroku.modules.NeedsPkgMod_73", sys.modules)
+
+        # 3. Mid-install_requirements race: file is deleted during pip install
+        del_path = Path(self.tmpdir) / "DelDuringPipMod_73.py"
+        del_path.write_text(
+            "# requires: demo-pkg\n"
+            "from heroku import loader\n"
+            "import builtins\n"
+            "if not getattr(builtins, '_ratko_test_del_ready', False):\n"
+            "    raise ModuleNotFoundError('missing', name='demo_pkg')\n"
+            "class DelDuringPipMod(loader.Module):\n"
+            "    strings = {'name': 'DelDuringPip'}\n",
+            encoding="utf-8",
+        )
+
+        async def fake_install_reqs_race_delete(reqs):
+            del_path.unlink(missing_ok=True)
+            __import__("builtins")._ratko_test_del_ready = True
+            return True
+
+        fake_loader_del = SimpleNamespace(
+            install_requirements=AsyncMock(side_effect=fake_install_reqs_race_delete)
+        )
+        allmodules.lookup = lambda name: fake_loader_del if name == "LoaderMod" else orig_lookup(name)
+        try:
+            with (
+                patch.object(core_loader, "LOADED_MODULES_DIR", self.tmpdir),
+                patch.object(core_loader, "_iter_module_files", return_value=[str(del_path)]),
+            ):
+                loaded3 = await allmodules.register_external()
+        finally:
+            allmodules.lookup = orig_lookup
+            if hasattr(__import__("builtins"), "_ratko_test_del_ready"):
+                delattr(__import__("builtins"), "_ratko_test_del_ready")
+
+        self.assertEqual(loaded3, [])
+        self.assertFalse(
+            any(m.__class__.__name__ == "DelDuringPipMod" for m in allmodules.modules)
+        )
+        self.assertNotIn("heroku.modules.DelDuringPipMod_73", sys.modules)
+
+        # 4. Active namespace already in sys.modules -> skip before overwriting sys.modules
+        from types import ModuleType
+
+        existing_ns_mod = ModuleType("heroku.modules.DupNs_73")
+        sys.modules["heroku.modules.DupNs_73"] = existing_ns_mod
+        self.addCleanup(sys.modules.pop, "heroku.modules.DupNs_73", None)
+        active_foo.__python_module__ = existing_ns_mod
+        spec_dup = core_loader.importlib.machinery.ModuleSpec(
+            "heroku.modules.DupNs_73",
+            core_loader.StringLoader(
+                "from heroku import loader\nclass AnotherMod(loader.Module):\n    strings = {'name': 'Another'}\n",
+                "<file>",
+            ),
+            origin="<file>",
+        )
+        res_dup = await allmodules.register_module(
+            spec_dup, "heroku.modules.DupNs_73", "<file>", skip_existing=True
+        )
+        self.assertIsNone(res_dup)
+        self.assertIs(sys.modules["heroku.modules.DupNs_73"], existing_ns_mod)
+
+    async def test_update_modules_syncs_aliases_in_finally_even_on_stage2_exception(self):
+        for fail_where in ("stage2a", "stage2b"):
+            with self.subTest(fail_where=fail_where):
+                db = FakeDB(
+                    {
+                        ("LoaderMod", "loaded_modules"): {
+                            "RemoteMod": "https://example.com/remote.py"
+                        }
+                    }
+                )
+                allmodules = make_modules_registry(db, tg_id=74)
+                allmodules.commands = {"ping": Mock()}
+                initial_aliases = {"p": "ping", "dead": "removedcmd arg"}
+                settings = FakeSettings(aliases=initial_aliases)
+                updater = SimpleNamespace(full_restart_complete=AsyncMock())
+                loader_mod = make_real_loader_mod(
+                    allmodules,
+                    db,
+                    auto_update=(fail_where == "stage2b"),
+                    settings=settings,
+                    updater=updater,
+                )
+                allmodules.modules = [loader_mod]
+                # Pre-populate aliases including a dead alias as client_ready() does
+                allmodules.add_aliases(initial_aliases)
+                self.assertIn("dead", allmodules.aliases)
+
+                if fail_where == "stage2a":
+                    allmodules.register_external = AsyncMock(
+                        side_effect=RuntimeError("stage2a unexpected crash")
+                    )
+                else:
+                    allmodules.register_external = AsyncMock(return_value=[])
+                    loader_mod._get_modules_to_load = AsyncMock(
+                        side_effect=RuntimeError("stage2b unexpected crash")
+                    )
+
+                with patch.object(loader_module.logger, "exception"):
+                    await loader_mod._update_modules()
+
+                # Dead alias MUST be pruned from memory even on exception; DB preserved!
+                self.assertEqual(allmodules.aliases, {"p": "ping"})
+                self.assertEqual(settings.get("aliases"), initial_aliases)
+                self.assertTrue(loader_mod.fully_loaded)
+                updater.full_restart_complete.assert_awaited_once_with(False)
+
+    async def test_update_modules_cancelled_mid_stage2_skips_finalization(self):
+        for cancel_where in ("register_external", "init_external_modules"):
+            with self.subTest(cancel_where=cancel_where):
+                db = FakeDB()
+                allmodules = make_modules_registry(db, tg_id=75)
+                settings = FakeSettings(aliases={"p": "ping"})
+                updater = SimpleNamespace(full_restart_complete=AsyncMock())
+                loader_mod = make_real_loader_mod(
+                    allmodules, db, auto_update=False, settings=settings, updater=updater
+                )
+                allmodules.modules = [loader_mod]
+                sync_spy = Mock(wraps=loader_mod._sync_aliases_from_settings)
+                loader_mod._sync_aliases_from_settings = sync_spy
+
+                entered = asyncio.Event()
+
+                async def blocking_register_external():
+                    if cancel_where == "register_external":
+                        entered.set()
+                        await asyncio.Event().wait()
+                    return [SimpleNamespace()]
+
+                async def blocking_init_external(loaded):
+                    if cancel_where == "init_external_modules":
+                        entered.set()
+                        await asyncio.Event().wait()
+
+                allmodules.register_external = blocking_register_external
+                allmodules.init_external_modules = blocking_init_external
+
+                task = asyncio.create_task(loader_mod._update_modules())
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+                self.assertFalse(loader_mod.fully_loaded)
+                sync_spy.assert_not_called()
+                updater.full_restart_complete.assert_not_awaited()
 
 
 if __name__ == "__main__":

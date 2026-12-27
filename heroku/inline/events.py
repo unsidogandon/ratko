@@ -43,7 +43,9 @@ class Events(InlineUnit):
 
         for mod in self._allmodules.modules:
             if (
-                not hasattr(mod, "bot_watcher")
+                getattr(mod, "_unloading", False)
+                or not getattr(mod, "_ratko_ready", True)
+                or not hasattr(mod, "bot_watcher")
                 or wrapped_message.text == "/start"
                 and mod.__class__.__name__ != "InlineStuff"
             ):

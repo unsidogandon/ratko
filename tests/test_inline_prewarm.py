@@ -641,6 +641,47 @@ class RegisterManagerPrewarmTest(unittest.IsolatedAsyncioTestCase):
             await manager._post_init_task
         await manager._stop()
 
+    async def test_register_manager_stops_and_cleans_up_on_cancellation(self):
+        manager = make_manager()
+        manager._name = None
+        manager._task = None
+        manager._cleaner_task = None
+        manager._post_init_task = None
+        manager._db = FakeDB()
+        manager._units = {}
+        manager._custom_map = {}
+        manager._assert_token = AsyncMock(return_value=True)
+        manager._cleanup_stale_bot_sessions = Mock()
+        manager._register_builtin_handlers = Mock()
+        manager._cleaner = AsyncMock()
+        manager._ensure_bot_folder = AsyncMock()
+
+        ping_entered = asyncio.Event()
+
+        async def blocking_ping(after_break=False):
+            ping_entered.set()
+            await asyncio.Event().wait()
+
+        manager._ping_bot = blocking_ping
+        bot_instance = FakeBotClient()
+
+        with patch("heroku.inline.core.TelegramClient", return_value=bot_instance), patch(
+            "heroku.inline.core.SQLiteSession", return_value=object()
+        ), patch("heroku.inline.core.TelethonBot"), patch(
+            "heroku.inline.core.get_display_name", return_value="Name"
+        ):
+            task = asyncio.create_task(manager.register_manager())
+            await asyncio.wait_for(ping_entered.wait(), timeout=2.0)
+            self.assertIs(manager._bot_client, bot_instance)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertTrue(bot_instance.disconnected)
+        self.assertIsNone(manager._bot_client)
+        self.assertIsNone(manager._bot)
+        self.assertFalse(manager.init_complete)
+
 
 if __name__ == "__main__":
     unittest.main()

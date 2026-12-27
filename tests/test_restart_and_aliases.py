@@ -2,6 +2,9 @@
 
 import asyncio
 from pathlib import Path
+import shutil
+import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -476,6 +479,8 @@ class RestartMessageOrderingTest(unittest.IsolatedAsyncioTestCase):
             todo={"BrokenMod": "https://example.com/broken.py"},
             download_side_effect=RuntimeError("boom"),
         )
+        allmodules.modules = [loader_mod]
+        allmodules.register_external = AsyncMock(return_value=[])
 
         with (
             patch.object(updater_module.asyncio, "sleep", AsyncMock()),
@@ -569,7 +574,12 @@ class AliasPersistenceAndSafetyTest(unittest.IsolatedAsyncioTestCase):
             command_names=("missingmodcmd",),
             origin="<file>",
         )
-        allmodules.register_module = AsyncMock(return_value=missing_mod)
+
+        async def fake_register_module(*args, **kwargs):
+            allmodules.modules.append(missing_mod)
+            return missing_mod
+
+        allmodules.register_module = AsyncMock(side_effect=fake_register_module)
         allmodules.send_config_one = Mock()
         loaded_ok = await loader_mod.load_module(
             "class MissingMod: pass\n",
@@ -592,6 +602,7 @@ class AliasPersistenceAndSafetyTest(unittest.IsolatedAsyncioTestCase):
         }
         settings_mod = make_settings_mod(allmodules, initial_aliases=initial_aliases)
         loader_mod = make_loader_mod(allmodules, db, settings_mod, auto_update=True)
+        allmodules.modules = [core_mod, loader_mod]
 
         # Simulate LoaderMod.client_ready() pre-populating all stored aliases before _update_modules()
         allmodules.add_aliases(initial_aliases)
@@ -611,6 +622,7 @@ class AliasPersistenceAndSafetyTest(unittest.IsolatedAsyncioTestCase):
         settings_mod = make_settings_mod(allmodules, initial_aliases={"p": "ping"})
         old_loader = make_loader_mod(allmodules, db, settings_mod)
         new_loader = make_loader_mod(allmodules, db, settings_mod)
+        allmodules.modules = [old_loader]
 
         late_ready_started = asyncio.Event()
         release_late = asyncio.Event()
@@ -621,7 +633,11 @@ class AliasPersistenceAndSafetyTest(unittest.IsolatedAsyncioTestCase):
             ready_coro=lambda: self._wait_and_signal(late_ready_started, release_late),
         )
 
-        allmodules.register_all = AsyncMock(return_value=[new_loader, late_core_mod])
+        async def fake_register_all(no_external=False):
+            allmodules.modules = [new_loader, late_core_mod]
+            return [new_loader, late_core_mod]
+
+        allmodules.register_all = AsyncMock(side_effect=fake_register_all)
         allmodules.send_config_one = Mock()
 
         scheduled_tasks = []
@@ -776,6 +792,585 @@ class AliasPersistenceAndSafetyTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("legacy", allmodules.aliases)
         self.assertEqual(settings_mod.get("aliases"), {"keep": "ping"})
         self.assertIn("aliases_removed:2:legacy, offlinealias", answers[-1])
+
+
+class TwoStageBootEndToEndTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ratko-two-stage-e2e-")
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+
+    def _cleanup_modules(self, allmodules):
+        for mod in list(getattr(allmodules, "modules", ())):
+            py_mod = getattr(mod, "__python_module__", None)
+            if py_mod is not None:
+                sys.modules.pop(py_mod.__name__, None)
+
+    async def test_two_stage_boot_core_first_message1_then_external_message2_without_rerunning_core(self):
+        core_dir = Path(self.tmpdir) / "modules"
+        loaded_dir = Path(self.tmpdir) / "loaded_modules"
+        core_dir.mkdir()
+        loaded_dir.mkdir()
+
+        (core_dir / "core_sample.py").write_text(
+            "from heroku import loader\n"
+            "class CoreSampleMod(loader.Module):\n"
+            "    strings = {'name': 'CoreSample'}\n"
+            "    def __init__(self):\n"
+            "        self.config_calls = 0\n"
+            "        self.ready_calls = 0\n"
+            "    def config_complete(self):\n"
+            "        self.config_calls += 1\n"
+            "    async def client_ready(self):\n"
+            "        self.ready_calls += 1\n"
+            "    @loader.command()\n"
+            "    async def coreping(self, message):\n"
+            "        return 'core-pong'\n",
+            encoding="utf-8",
+        )
+        (loaded_dir / "ExtAlphaMod_77.py").write_text(
+            "from heroku import loader\n"
+            "class ExtAlphaMod(loader.Module):\n"
+            "    strings = {'name': 'ExtAlpha'}\n"
+            "    def __init__(self):\n"
+            "        self.config_calls = 0\n"
+            "        self.ready_calls = 0\n"
+            "    def config_complete(self):\n"
+            "        self.config_calls += 1\n"
+            "    async def client_ready(self):\n"
+            "        self.ready_calls += 1\n"
+            "    @loader.command()\n"
+            "    async def extalpha(self, message):\n"
+            "        return 'alpha-ok'\n",
+            encoding="utf-8",
+        )
+        (loaded_dir / "ExtBetaMod_77.py").write_text(
+            "from heroku import loader\n"
+            "class ExtBetaMod(loader.Module):\n"
+            "    strings = {'name': 'ExtBeta'}\n"
+            "    def __init__(self):\n"
+            "        self.config_calls = 0\n"
+            "        self.ready_calls = 0\n"
+            "    def config_complete(self):\n"
+            "        self.config_calls += 1\n"
+            "    async def client_ready(self):\n"
+            "        self.ready_calls += 1\n"
+            "    @loader.command()\n"
+            "    async def extbeta(self, message):\n"
+            "        return 'beta-ok'\n",
+            encoding="utf-8",
+        )
+
+        alpha_url = "https://example.com/ext_alpha.py"
+        db = FakeDB({("LoaderMod", "loaded_modules"): {"ExtAlphaMod": alpha_url}})
+        allmodules = make_modules_registry(db)
+        allmodules.client.tg_id = 77
+        allmodules.translator = SimpleNamespace(
+            load_module_translations=AsyncMock(return_value={}),
+            getkey=lambda key: False,
+            db=db,
+        )
+        settings_mod = make_settings_mod(
+            allmodules,
+            initial_aliases={
+                "cp": "CorePing",
+                "ea": "ExtAlpha --fast",
+                "missing": "NoSuchCmd",
+            },
+        )
+        # 5 total modules expected across core + external:
+        # CoreSampleMod, LoaderMod, UpdaterMod, ExtAlphaMod, ExtBetaMod
+        updater_mod = make_updater_mod(
+            allmodules,
+            db,
+            msg_ref="123:456",
+            modules_count=5,
+        )
+        updater_mod.config = core_loader.ModuleConfig(
+            core_loader.ConfigValue("GIT_ORIGIN_URL", "https://github.com/unsidogandon/ratko"),
+            core_loader.ConfigValue("GIT_BRANCH", "main"),
+            core_loader.ConfigValue("disable_notifications", True),
+            core_loader.ConfigValue("autoupdate", False),
+        )
+        loader_mod = make_loader_mod(allmodules, db, settings_mod, updater_mod)
+        loader_mod.config = core_loader.ModuleConfig(
+            core_loader.ConfigValue("MODULES_REPO", loader_module.DEFAULT_MODULES_REPO),
+            core_loader.ConfigValue("auto_update_modules", False),
+        )
+
+        edits = []
+        modules_at_msg1 = None
+        modules_at_msg2 = None
+
+        async def record_edit(chat_id, msg_id, text):
+            nonlocal modules_at_msg1, modules_at_msg2
+            tag = text.split(":", 1)[0]
+            edits.append(tag)
+            snapshot = [m.__class__.__name__ for m in allmodules.modules]
+            if tag == "SUCCESS":
+                modules_at_msg1 = snapshot
+            else:
+                modules_at_msg2 = snapshot
+
+        updater_mod._client.edit_message = AsyncMock(side_effect=record_edit)
+
+        async def updater_ready():
+            if updater_mod.get("selfupdatemsg") is not None:
+                await updater_mod.update_complete()
+
+        updater_mod.client_ready = updater_ready
+
+        scheduled_tasks = []
+        real_ensure_future = asyncio.ensure_future
+
+        def track_future(coro):
+            task = real_ensure_future(coro)
+            scheduled_tasks.append(task)
+            return task
+
+        with (
+            patch.object(core_loader.utils, "get_base_dir", return_value=self.tmpdir),
+            patch.object(core_loader, "LOADED_MODULES_DIR", str(loaded_dir)),
+            patch.object(
+                loader_module,
+                "RemoteStorage",
+                lambda client: SimpleNamespace(client=client),
+            ),
+            patch.object(loader_module.asyncio, "ensure_future", side_effect=track_future),
+            patch.object(updater_module.asyncio, "sleep", AsyncMock()),
+        ):
+            # --- Stage 1: Core-only boot ---
+            core_loaded = await allmodules.register_all(None, no_external=True)
+            self.addCleanup(self._cleanup_modules, allmodules)
+            self.assertEqual([m.__class__.__name__ for m in core_loaded], ["CoreSampleMod"])
+            core_sample = core_loaded[0]
+
+            # Add LoaderMod & UpdaterMod alongside core_sample (as core modules)
+            allmodules.modules.extend([loader_mod, updater_mod])
+            allmodules.send_config()
+            self.assertEqual(core_sample.config_calls, 1)
+
+            await allmodules.send_ready()
+            self.assertEqual(core_sample.ready_calls, 1)
+            # Message #1 fired BEFORE external modules are loaded!
+            self.assertEqual(edits, ["SUCCESS"])
+            self.assertEqual(
+                modules_at_msg1,
+                ["CoreSampleMod", "LoaderMod", "UpdaterMod"],
+            )
+            self.assertNotIn("extalpha", allmodules.commands)
+            self.assertNotIn("extbeta", allmodules.commands)
+
+            # --- Stage 2: Background external module load + Message #2 ---
+            self.assertEqual(len(scheduled_tasks), 1)
+            await asyncio.gather(*scheduled_tasks)
+
+        # Core module was NOT re-configured or re-readied in Stage 2!
+        self.assertEqual(core_sample.config_calls, 1)
+        self.assertEqual(core_sample.ready_calls, 1)
+
+        # External modules loaded, configured once, readied once, URL origin restored
+        ext_alpha = next(m for m in allmodules.modules if m.__class__.__name__ == "ExtAlphaMod")
+        ext_beta = next(m for m in allmodules.modules if m.__class__.__name__ == "ExtBetaMod")
+        self.assertEqual(ext_alpha.config_calls, 1)
+        self.assertEqual(ext_alpha.ready_calls, 1)
+        self.assertEqual(ext_alpha.__origin__, alpha_url)
+        self.assertEqual(ext_beta.config_calls, 1)
+        self.assertEqual(ext_beta.ready_calls, 1)
+        self.assertEqual(ext_beta.__origin__, "<file>")
+
+        # Both core and external commands and aliases work; missing alias pruned from memory only
+        self.assertEqual(await allmodules.commands["coreping"](None), "core-pong")
+        self.assertEqual(await allmodules.commands["extalpha"](None), "alpha-ok")
+        self.assertEqual(await allmodules.commands["extbeta"](None), "beta-ok")
+        self.assertEqual(
+            allmodules.aliases,
+            {"cp": "coreping", "ea": "extalpha --fast"},
+        )
+        self.assertEqual(settings_mod.set_calls, [])
+
+        # Message #2 saw all 5 modules (3 core + 2 external) -> FULL_SUCCESS!
+        self.assertEqual(edits, ["SUCCESS", "FULL_SUCCESS"])
+        self.assertEqual(len(modules_at_msg2), 5)
+        self.assertIn("ExtAlphaMod", modules_at_msg2)
+        self.assertIn("ExtBetaMod", modules_at_msg2)
+        self.assertTrue(loader_mod.fully_loaded)
+
+
+class MainStartupOptimizationTest(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _make_heroku_stub():
+        app = object.__new__(heroku.main.Heroku)
+        app.omit_log = False
+        app.clients = heroku.main.SuperList()
+        app.startup_live = SimpleNamespace(
+            stage=Mock(),
+            finalize=Mock(),
+            stop=Mock(),
+        )
+        app._startup_live_claimed = True
+        return app
+
+    @staticmethod
+    def _make_fake_client(*, connected=True, me_values=None):
+        state = {"connected": connected}
+        me_iter = iter(me_values) if me_values is not None else None
+        default_me = SimpleNamespace(id=42, phone="12345", premium=False)
+
+        async def fake_get_me():
+            if me_iter is not None:
+                return next(me_iter)
+            return default_me
+
+        async def fake_start():
+            state["connected"] = True
+            return client
+
+        client = SimpleNamespace(
+            session=object(),
+            is_connected=lambda: state["connected"],
+            get_me=AsyncMock(side_effect=fake_get_me),
+            start=AsyncMock(side_effect=fake_start),
+            disconnect=AsyncMock(),
+            run_until_disconnected=AsyncMock(),
+            add_event_handler=Mock(),
+            _state=state,
+        )
+        return client, default_me
+
+    async def test_amain_wrapper_and_amain_perform_single_get_me_and_always_disconnect(self):
+        app = self._make_heroku_stub()
+        client, me = self._make_fake_client(connected=True)
+
+        fake_db = SimpleNamespace(
+            init=AsyncMock(),
+            ensure_content_channel=AsyncMock(),
+        )
+        fake_translator = SimpleNamespace(init=AsyncMock())
+        fake_inline = SimpleNamespace(register_manager=AsyncMock())
+        fake_modules = SimpleNamespace(
+            inline=fake_inline,
+            register_all=AsyncMock(return_value=[]),
+            send_config=Mock(),
+            send_ready=AsyncMock(),
+            startup_progress=None,
+        )
+
+        with (
+            patch.object(heroku.main.StringSession, "save", return_value="sess-str"),
+            patch.object(heroku.main, "register_secret"),
+            patch.object(heroku.main.database, "Database", return_value=fake_db),
+            patch.object(heroku.main, "Translator", return_value=fake_translator),
+            patch.object(heroku.main.loader, "Modules", return_value=fake_modules),
+            patch.object(heroku.main, "CommandDispatcher", return_value=SimpleNamespace(
+                check_security=Mock(),
+                handle_incoming=AsyncMock(),
+                handle_command=AsyncMock(),
+                handle_raw=AsyncMock(),
+            )),
+            patch.object(app, "_badge", AsyncMock()),
+        ):
+            await app.amain_wrapper(client)
+
+        # Exactly ONE get_me() RPC across amain_wrapper + amain (not 3!), zero start() calls!
+        client.get_me.assert_awaited_once()
+        client.start.assert_not_awaited()
+        self.assertEqual(client._tg_id, me.id)
+        self.assertEqual(client.tg_id, me.id)
+        self.assertEqual(client.id, me.id)
+        self.assertIs(client.heroku_me, me)
+        self.assertIs(client.hikka_me, me)
+        client.disconnect.assert_awaited_once()
+
+    async def test_amain_wrapper_fallback_to_start_and_disconnect_guaranteed_on_error(self):
+        # 1. Connected client whose get_me() returns None -> falls back to start() and refetches get_me()
+        app1 = self._make_heroku_stub()
+        me1 = SimpleNamespace(id=101, phone="999", premium=False)
+        client1, _ = self._make_fake_client(connected=True, me_values=[None, me1])
+        amain1 = AsyncMock(return_value=False)
+
+        with (
+            patch.object(heroku.main.StringSession, "save", return_value="s1"),
+            patch.object(heroku.main, "register_secret"),
+            patch.object(app1, "amain", amain1),
+        ):
+            await app1.amain_wrapper(client1)
+
+        client1.start.assert_awaited_once()
+        self.assertEqual(client1.get_me.await_count, 2)
+        self.assertEqual(client1.tg_id, 101)
+        client1.disconnect.assert_awaited_once()
+
+        # 2. Disconnected client -> falls back to start() then fetches get_me()
+        app2 = self._make_heroku_stub()
+        me2 = SimpleNamespace(id=202, phone="888", premium=False)
+        client2, _ = self._make_fake_client(connected=False, me_values=[me2])
+        amain2 = AsyncMock(return_value=False)
+
+        with (
+            patch.object(heroku.main.StringSession, "save", return_value="s2"),
+            patch.object(heroku.main, "register_secret"),
+            patch.object(app2, "amain", amain2),
+        ):
+            await app2.amain_wrapper(client2)
+
+        client2.start.assert_awaited_once()
+        client2.get_me.assert_awaited_once()
+        self.assertEqual(client2.tg_id, 202)
+        client2.disconnect.assert_awaited_once()
+
+        # 3. Exception inside amain() -> disconnect() STILL runs in finally:
+        app3 = self._make_heroku_stub()
+        client3, _ = self._make_fake_client(connected=True)
+
+        with (
+            patch.object(heroku.main.StringSession, "save", return_value="s3"),
+            patch.object(heroku.main, "register_secret"),
+            patch.object(app3, "amain", AsyncMock(side_effect=RuntimeError("amain boom"))),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "amain boom"):
+                await app3.amain_wrapper(client3)
+
+        client3.disconnect.assert_awaited_once()
+
+    async def test_amain_overlaps_inline_with_core_load_before_content_channel_and_nonblocking_badge(self):
+        app = self._make_heroku_stub()
+        client, me = self._make_fake_client(connected=True)
+        client.heroku_me = me
+        client.tg_id = me.id
+
+        order = []
+        inline_started = asyncio.Event()
+        allow_inline_finish = asyncio.Event()
+        badge_started = asyncio.Event()
+        badge_cancelled = asyncio.Event()
+
+        async def fake_register_manager():
+            order.append("inline_start")
+            inline_started.set()
+            await allow_inline_finish.wait()
+            order.append("inline_done")
+
+        async def fake_register_all(mods=None, no_external=False):
+            self.assertIsNone(mods)
+            self.assertTrue(no_external)
+            # Waiting on inline_started proves register_manager() runs CONCURRENTLY with register_all!
+            await asyncio.wait_for(inline_started.wait(), timeout=2.0)
+            order.append("register_all_core")
+            return []
+
+        def fake_send_config():
+            order.append("send_config")
+            allow_inline_finish.set()
+
+        async def fake_ensure_content_channel():
+            # inline.register_manager() MUST have completed before ensure_content_channel!
+            self.assertIn("inline_done", order)
+            order.append("ensure_content_channel")
+
+        async def fake_send_ready():
+            order.append("send_ready")
+
+        async def slow_badge(_client):
+            badge_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                badge_cancelled.set()
+                raise
+
+        async def fake_run_until_disconnected():
+            # Let the non-blocking badge task start while we are already in run_until_disconnected()
+            await asyncio.wait_for(badge_started.wait(), timeout=2.0)
+            order.append("running")
+
+        client.run_until_disconnected = AsyncMock(side_effect=fake_run_until_disconnected)
+
+        fake_db = SimpleNamespace(
+            init=AsyncMock(),
+            ensure_content_channel=AsyncMock(side_effect=fake_ensure_content_channel),
+        )
+        fake_translator = SimpleNamespace(init=AsyncMock())
+        fake_modules = SimpleNamespace(
+            inline=SimpleNamespace(register_manager=fake_register_manager),
+            register_all=AsyncMock(side_effect=fake_register_all),
+            send_config=Mock(side_effect=fake_send_config),
+            send_ready=AsyncMock(side_effect=fake_send_ready),
+            startup_progress=None,
+        )
+
+        with (
+            patch.object(heroku.main.database, "Database", return_value=fake_db),
+            patch.object(heroku.main, "Translator", return_value=fake_translator),
+            patch.object(heroku.main.loader, "Modules", return_value=fake_modules),
+            patch.object(heroku.main, "CommandDispatcher", return_value=SimpleNamespace(
+                check_security=Mock(),
+                handle_incoming=AsyncMock(),
+                handle_command=AsyncMock(),
+                handle_raw=AsyncMock(),
+            )),
+            patch.object(app, "_badge", side_effect=slow_badge),
+        ):
+            await app.amain(True, client)
+
+        self.assertEqual(
+            order,
+            [
+                "inline_start",
+                "register_all_core",
+                "send_config",
+                "inline_done",
+                "ensure_content_channel",
+                "send_ready",
+                "running",
+            ],
+        )
+        # Badge ran non-blockingly AND was cleanly cancelled & awaited on shutdown
+        self.assertTrue(badge_cancelled.is_set())
+
+    async def test_amain_cancels_and_stops_inline_when_core_stage_fails(self):
+        for fail_step, inline_already_done in (
+            ("register_all", False),
+            ("send_config", False),
+            ("register_all", True),
+            ("send_config", True),
+        ):
+            with self.subTest(
+                fail_step=fail_step, inline_already_done=inline_already_done
+            ):
+                app = self._make_heroku_stub()
+                client, me = self._make_fake_client(connected=True)
+                client.heroku_me = me
+                client.tg_id = me.id
+
+                inline_started = asyncio.Event()
+                inline_cancelled = asyncio.Event()
+                captured_task = []
+                stop_mock = AsyncMock()
+
+                async def fake_register_manager():
+                    captured_task.append(asyncio.current_task())
+                    inline_started.set()
+                    if inline_already_done:
+                        return True
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        inline_cancelled.set()
+                        raise
+
+                async def fake_register_all(mods=None, no_external=False):
+                    await asyncio.wait_for(inline_started.wait(), timeout=2.0)
+                    if inline_already_done:
+                        await asyncio.sleep(0)
+                    if fail_step == "register_all":
+                        raise RuntimeError("register_all boom")
+                    return []
+
+                def fake_send_config():
+                    if fail_step == "send_config":
+                        raise RuntimeError("send_config boom")
+
+                fake_db = SimpleNamespace(
+                    init=AsyncMock(),
+                    ensure_content_channel=AsyncMock(),
+                )
+                fake_translator = SimpleNamespace(init=AsyncMock())
+                fake_modules = SimpleNamespace(
+                    inline=SimpleNamespace(
+                        register_manager=fake_register_manager,
+                        _stop=stop_mock,
+                    ),
+                    register_all=AsyncMock(side_effect=fake_register_all),
+                    send_config=Mock(side_effect=fake_send_config),
+                    send_ready=AsyncMock(),
+                    startup_progress=None,
+                )
+
+                with (
+                    patch.object(heroku.main.database, "Database", return_value=fake_db),
+                    patch.object(heroku.main, "Translator", return_value=fake_translator),
+                    patch.object(heroku.main.loader, "Modules", return_value=fake_modules),
+                    patch.object(heroku.main, "CommandDispatcher", return_value=SimpleNamespace(
+                        check_security=Mock(),
+                        handle_incoming=AsyncMock(),
+                        handle_command=AsyncMock(),
+                        handle_raw=AsyncMock(),
+                    )),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, f"{fail_step} boom"):
+                        await app.amain(True, client)
+
+                # inline_task finished/cancelled AND modules.inline._stop() ALWAYS ran!
+                self.assertEqual(len(captured_task), 1)
+                self.assertTrue(captured_task[0].done())
+                if not inline_already_done:
+                    self.assertTrue(inline_cancelled.is_set())
+                stop_mock.assert_awaited_once()
+                fake_db.ensure_content_channel.assert_not_awaited()
+
+    async def test_amain_does_not_leak_badge_task_if_progress_finalize_raises(self):
+        app = self._make_heroku_stub()
+        app._startup_live_claimed = False
+        app.startup_live = SimpleNamespace(
+            stage=Mock(),
+            finalize=Mock(side_effect=RuntimeError("tty finalize boom")),
+            stop=Mock(),
+        )
+        client, me = self._make_fake_client(connected=True)
+        client.heroku_me = me
+        client.tg_id = me.id
+
+        badge_mock = AsyncMock()
+        fake_db = SimpleNamespace(
+            init=AsyncMock(),
+            ensure_content_channel=AsyncMock(),
+        )
+        fake_translator = SimpleNamespace(init=AsyncMock())
+        fake_modules = SimpleNamespace(
+            inline=SimpleNamespace(register_manager=AsyncMock(), _stop=AsyncMock()),
+            register_all=AsyncMock(return_value=[]),
+            send_config=Mock(),
+            send_ready=AsyncMock(),
+            startup_progress=None,
+        )
+
+        with (
+            patch.object(heroku.main.database, "Database", return_value=fake_db),
+            patch.object(heroku.main, "Translator", return_value=fake_translator),
+            patch.object(heroku.main.loader, "Modules", return_value=fake_modules),
+            patch.object(heroku.main, "CommandDispatcher", return_value=SimpleNamespace(
+                check_security=Mock(),
+                handle_incoming=AsyncMock(),
+                handle_command=AsyncMock(),
+                handle_raw=AsyncMock(),
+            )),
+            patch.object(app, "_badge", badge_mock),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "tty finalize boom"):
+                await app.amain(True, client)
+
+        badge_mock.assert_not_called()
+
+    async def test_badge_offloads_git_repo_to_run_sync(self):
+        app = self._make_heroku_stub()
+        client = SimpleNamespace(
+            tg_id=42,
+            heroku_me=SimpleNamespace(premium=False),
+            heroku_db=SimpleNamespace(get=lambda *a, **kw: "."),
+            heroku_inline=SimpleNamespace(
+                bot=SimpleNamespace(send_photo=AsyncMock())
+            ),
+        )
+        run_sync_mock = AsyncMock(return_value=("abcdef1234567", "Up-to-date"))
+
+        with (
+            patch.object(heroku.main.version, "NO_GIT", False),
+            patch.object(heroku.main.utils, "run_sync", run_sync_mock),
+        ):
+            await app._badge(client)
+
+        run_sync_mock.assert_awaited_once()
+        self.assertTrue(callable(run_sync_mock.await_args.args[0]))
 
 
 if __name__ == "__main__":

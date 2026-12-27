@@ -2061,9 +2061,20 @@ class LoaderMod(loader.Module):
                     self.allmodules.add_alias(alias, *parts)
 
     async def _update_modules(self):
+        def _is_still_active() -> bool:
+            if getattr(self, "_unloading", False):
+                return False
+            mods = getattr(self.allmodules, "modules", None)
+            if isinstance(mods, list) and self not in mods:
+                return False
+            return True
+
         ready_event = getattr(self.allmodules, "_ready_event", None)
         if isinstance(ready_event, asyncio.Event):
             await ready_event.wait()
+
+        if not _is_still_active():
+            return
 
         if getattr(self, "_skip_update_modules", False) is True:
             try:
@@ -2071,74 +2082,130 @@ class LoaderMod(loader.Module):
             except Exception:
                 logger.exception("Failed to sync aliases after core reload")
             finally:
-                self.fully_loaded = True
+                if _is_still_active():
+                    self.fully_loaded = True
             return
 
         self._secure_boot = False
+        stage2_started = False
+        cancelled = False
 
         try:
-            raw_todo = await self._get_modules_to_load()
-            todo = dict(raw_todo) if isinstance(raw_todo, dict) else {}
+            is_secure_boot = (
+                bool(self._db.get(loader.__name__, "secure_boot", False))
+                or getattr(self.allmodules, "secure_boot", False) is True
+            )
 
-            if self._db.get(loader.__name__, "secure_boot", False):
+            if is_secure_boot:
                 self._db.set(loader.__name__, "secure_boot", False)
                 self._secure_boot = True
-            elif self.config["auto_update_modules"]:
-                # Re-installing modules from their source links on every
-                # boot silently executes remote code without any owner
-                # action: a compromised module repo would mean RCE on
-                # restart. That is why this is opt-in. Modules are still
-                # loaded from their local copies (loaded_modules/);
-                # updates are installed explicitly via .dlmod
-                try:
-                    sig = inspect.signature(self.download_and_install)
-                    accepts_boot_update = "boot_update" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD
-                        for p in sig.parameters.values()
-                    )
-                except (TypeError, ValueError):
-                    accepts_boot_update = True
+            else:
+                stage2_started = True
+                # Stage 2a: load and initialize local external modules from disk.
+                register_external = getattr(self.allmodules, "register_external", None)
+                init_external = getattr(
+                    self.allmodules, "init_external_modules", None
+                )
+                loaded_external = []
+                if inspect.iscoroutinefunction(register_external):
+                    loaded_external = await register_external()
+                if loaded_external and callable(init_external):
+                    init_res = init_external(loaded_external)
+                    if inspect.isawaitable(init_res):
+                        await init_res
 
-                for name, mod in todo.items():
-                    current_loaded = self.get("loaded_modules", None)
-                    if isinstance(current_loaded, dict):
-                        current_val = current_loaded.get(name)
-                        norm_current = (
-                            current_val.strip()
-                            if isinstance(current_val, str)
-                            else current_val
-                        )
-                        norm_mod = mod.strip() if isinstance(mod, str) else mod
-                        if norm_current != norm_mod:
-                            logger.debug(
-                                "Skipping boot update for %s: DB entry changed during startup",
-                                name,
-                            )
-                            continue
+                if not _is_still_active():
+                    return
+
+                # Stage 2b: optional remote auto-update from saved URLs.
+                if self.config["auto_update_modules"]:
+                    # Re-installing modules from their source links on every
+                    # boot silently executes remote code without any owner
+                    # action: a compromised module repo would mean RCE on
+                    # restart. That is why this is opt-in. Modules are still
+                    # loaded from their local copies (loaded_modules/);
+                    # updates are installed explicitly via .dlmod
+                    raw_todo = await self._get_modules_to_load()
+                    todo = dict(raw_todo) if isinstance(raw_todo, dict) else {}
+
                     try:
-                        if accepts_boot_update:
-                            await self.download_and_install(
-                                mod, name=name, boot_update=True
-                            )
-                        else:
-                            await self.download_and_install(mod, name=name)
-                    except Exception:
-                        logger.exception(
-                            "Failed to boot-update external module %s (%s)",
-                            name,
-                            mod,
+                        sig = inspect.signature(self.download_and_install)
+                        accepts_boot_update = "boot_update" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
                         )
+                    except (TypeError, ValueError):
+                        accepts_boot_update = True
 
-                self.update_modules_in_db()
+                    for name, mod in todo.items():
+                        if not _is_still_active():
+                            return
+                        current_loaded = self.get("loaded_modules", None)
+                        if isinstance(current_loaded, dict):
+                            current_val = current_loaded.get(name)
+                            norm_current = (
+                                current_val.strip()
+                                if isinstance(current_val, str)
+                                else current_val
+                            )
+                            norm_mod = mod.strip() if isinstance(mod, str) else mod
+                            if norm_current != norm_mod:
+                                logger.debug(
+                                    "Skipping boot update for %s: DB entry changed during startup",
+                                    name,
+                                )
+                                continue
+                        try:
+                            if accepts_boot_update:
+                                await self.download_and_install(
+                                    mod, name=name, boot_update=True
+                                )
+                            else:
+                                await self.download_and_install(mod, name=name)
+                        except Exception:
+                            logger.exception(
+                                "Failed to boot-update external module %s (%s)",
+                                name,
+                                mod,
+                            )
 
-            self._sync_aliases_from_settings()
+                    if not _is_still_active():
+                        return
+                    self.update_modules_in_db()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         except Exception:
             logger.exception("Failed to finish boot module update")
         finally:
-            self.fully_loaded = True
+            active = _is_still_active()
+            if not cancelled and (active or stage2_started):
+                target_loader = self
+                if not active:
+                    with contextlib.suppress(AttributeError):
+                        looked_up = self.lookup("loader")
+                        if looked_up:
+                            target_loader = looked_up
 
-            with contextlib.suppress(AttributeError):
-                await self.lookup("Updater").full_restart_complete(self._secure_boot)
+                try:
+                    sync_aliases = getattr(
+                        target_loader, "_sync_aliases_from_settings", None
+                    )
+                    if callable(sync_aliases):
+                        sync_aliases()
+                    else:
+                        self._sync_aliases_from_settings()
+                except Exception:
+                    logger.exception("Failed to sync aliases after boot module update")
+
+                if active:
+                    self.fully_loaded = True
+                elif target_loader is not self:
+                    target_loader.fully_loaded = True
+
+                with contextlib.suppress(AttributeError):
+                    if updater := self.lookup("Updater"):
+                        await updater.full_restart_complete(self._secure_boot)
 
     def flush_cache(self) -> int:
         """Flush the cache of links to modules"""
@@ -2209,15 +2276,28 @@ class LoaderMod(loader.Module):
 
         await utils.answer(message, self.strings["ml_load_module"])
 
+        def _mod_strings_name(module) -> str:
+            strings = getattr(module, "strings", None)
+            if callable(strings):
+                try:
+                    return str(strings("name"))
+                except (KeyError, AttributeError, TypeError):
+                    pass
+            elif isinstance(strings, dict):
+                val = strings.get("name")
+                if val is not None:
+                    return str(val)
+            return str(getattr(module, "name", module.__class__.__name__))
+
         exact = True
         if not (
             class_name := next(
                 (
-                    module.strings("name")
+                    _mod_strings_name(module)
                     for module in self.allmodules.modules
                     if args.lower()
                     in {
-                        module.strings("name").lower(),
+                        _mod_strings_name(module).lower(),
                         module.__class__.__name__.lower(),
                     }
                 ),
@@ -2229,7 +2309,7 @@ class LoaderMod(loader.Module):
                     reversed(
                         sorted(
                             [
-                                module.strings["name"].lower()
+                                _mod_strings_name(module).lower()
                                 for module in self.allmodules.modules
                             ]
                             + [

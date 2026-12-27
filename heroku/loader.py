@@ -662,7 +662,9 @@ class Modules:
             callback_handlers = {}
             watchers = []
             for module in self.modules:
-                if getattr(module, "_unloading", False):
+                if getattr(module, "_unloading", False) or not getattr(
+                    module, "_ratko_ready", True
+                ):
                     continue
                 for name, handler in module.heroku_commands.items():
                     commands[name.lower()] = handler
@@ -709,7 +711,7 @@ class Modules:
 
             external_mods = (
                 []
-                if self.secure_boot
+                if self.secure_boot or no_external
                 else [
                     Path(mod).resolve()
                     for mod in _iter_module_files(
@@ -726,6 +728,69 @@ class Modules:
             loaded += await self._register_modules(external_mods, "<file>")
 
         return loaded
+
+    async def register_external(self) -> typing.List[Module]:
+        """Load saved external modules for this account from disk."""
+        if self.secure_boot is True:
+            return []
+
+        if not os.path.isdir(LOADED_MODULES_DIR):
+            return []
+
+        external_mods = [
+            Path(mod).resolve()
+            for mod in _iter_module_files(
+                LOADED_MODULES_DIR,
+                include=lambda name: name.endswith(f"_{self.client.tg_id}.py"),
+            )
+        ]
+        if not external_mods:
+            return []
+
+        return await self._register_modules(
+            external_mods,
+            "<file>",
+            skip_existing=True,
+            configure_immediately=True,
+        )
+
+    async def init_external_modules(self, loaded: typing.List[Module]) -> None:
+        """Configure (if needed) and ready newly registered external modules without touching core modules."""
+        if not loaded:
+            return
+
+        configured: list[Module] = []
+        for mod in loaded:
+            if getattr(mod, "_unloading", False) or mod not in self.modules:
+                continue
+            if not getattr(mod, "_ratko_configured", False):
+                try:
+                    self.send_config_one(mod)
+                except Exception:
+                    logger.exception(
+                        "Failed to configure external module %s, unloading", mod
+                    )
+                    if mod in self.modules:
+                        self.modules.remove(mod)
+                    if hasattr(self, "_lookup_cache"):
+                        del self._lookup_cache
+                    with contextlib.suppress(Exception):
+                        await self._shutdown_module(mod, "unload")
+                    continue
+                mod._ratko_configured = True
+            configured.append(mod)
+
+        active = [
+            mod
+            for mod in configured
+            if not getattr(mod, "_unloading", False) and mod in self.modules
+        ]
+        if not active:
+            return
+
+        await asyncio.gather(
+            *(self.send_ready_one_wrapper(mod) for mod in active)
+        )
 
     def _get_saved_module_origins(self) -> dict[str, str]:
         db = getattr(self, "_db", None)
@@ -774,12 +839,16 @@ class Modules:
         self,
         modules: list,
         origin: str = "<core>",
+        skip_existing: bool = False,
+        configure_immediately: bool = False,
     ) -> list[Module]:
         with contextlib.suppress(AttributeError):
             _heroku_client_id_logging_tag = copy.copy(self.client.tg_id)  # noqa: F841
 
         loaded = []
         saved_origins = self._get_saved_module_origins() if origin == "<file>" else {}
+        tg_id = getattr(getattr(self, "client", None), "tg_id", None)
+        tg_id_suffix = f"_{tg_id}" if tg_id is not None else ""
 
         for mod in modules:
             # Yield to the event loop between modules: the loading is
@@ -788,7 +857,31 @@ class Modules:
             # from making any network progress in parallel
             await asyncio.sleep(0)
             try:
+                if skip_existing and not os.path.isfile(mod):
+                    logger.debug(
+                        "Skipping external module %s: file no longer exists", mod
+                    )
+                    continue
+
                 mod_shortname = os.path.basename(mod).rsplit(".py", maxsplit=1)[0]
+                if skip_existing:
+                    expected_cls = (
+                        mod_shortname.removesuffix(tg_id_suffix)
+                        if tg_id_suffix
+                        else mod_shortname
+                    )
+                    if any(
+                        not getattr(m, "_unloading", False)
+                        and m.__class__.__name__ == expected_cls
+                        for m in self.modules
+                    ):
+                        logger.debug(
+                            "Skipping external module %s: %s is already loaded",
+                            mod,
+                            expected_cls,
+                        )
+                        continue
+
                 module_name = f"{__package__}.{MODULES_NAME}.{mod_shortname}"
                 user_friendly_origin = (
                     "<core {}>" if origin == "<core>" else "<file {}>"
@@ -804,11 +897,40 @@ class Modules:
                     origin=user_friendly_origin,
                 )
 
-                ret = await self.register_module(spec, module_name, origin)
+                if skip_existing:
+                    ret = await self.register_module(
+                        spec,
+                        module_name,
+                        origin,
+                        skip_existing=True,
+                        source_path=mod,
+                    )
+                else:
+                    ret = await self.register_module(spec, module_name, origin)
+
+                if ret is None:
+                    continue
+
                 if origin == "<file>" and saved_origins:
                     saved_url = saved_origins.get(ret.__class__.__name__)
                     if saved_url:
                         ret.__origin__ = saved_url
+
+                if configure_immediately:
+                    try:
+                        self.send_config_one(ret)
+                    except Exception:
+                        logger.exception(
+                            "Failed to configure external module %s, unloading", ret
+                        )
+                        if ret in self.modules:
+                            self.modules.remove(ret)
+                        if hasattr(self, "_lookup_cache"):
+                            del self._lookup_cache
+                        with contextlib.suppress(Exception):
+                            await self._shutdown_module(ret, "unload")
+                        continue
+                    ret._ratko_configured = True
 
                 loaded += [ret]
 
@@ -825,12 +947,13 @@ class Modules:
         origin: str = "<core>",
         save_fs: bool = False,
         install_requires: bool = True,
-    ) -> Module:
+        skip_existing: bool = False,
+        source_path: str | Path | None = None,
+    ) -> Module | None:
         """Register single module from importlib spec"""
         with contextlib.suppress(AttributeError):
             _heroku_client_id_logging_tag = copy.copy(self.client.tg_id)  # noqa: F841
 
-        module = importlib.util.module_from_spec(spec)
         previous_module = sys.modules.get(module_name)
         previous_instance = next(
             (
@@ -841,7 +964,32 @@ class Modules:
             ),
             None,
         )
+        if skip_existing and previous_module is not None and any(
+            not getattr(instance, "_unloading", False)
+            and (
+                getattr(instance, "__python_module__", None) is previous_module
+                or getattr(instance.__class__, "__module__", None) == module_name
+            )
+            for instance in self.modules
+        ):
+            logger.debug(
+                "Skipping module %s: namespace already owned by active module",
+                module_name,
+            )
+            return None
+
+        module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
+
+        def _restore_sys_module() -> None:
+            if sys.modules.get(module_name) is module:
+                if previous_module is None or (
+                    previous_instance is not None
+                    and previous_instance not in self.modules
+                ):
+                    sys.modules.pop(module_name, None)
+                else:
+                    sys.modules[module_name] = previous_module
 
         async def _exec_module():
             attempted = False
@@ -904,6 +1052,19 @@ class Modules:
                 else None
             )
             await _exec_module()
+            if (
+                skip_existing
+                and source_path is not None
+                and not os.path.isfile(source_path)
+            ):
+                logger.debug(
+                    "Skipping module %s: source file %s was removed during import",
+                    module_name,
+                    source_path,
+                )
+                _restore_sys_module()
+                return None
+
             module_classes = [
                 value
                 for value in vars(module).values()
@@ -916,11 +1077,36 @@ class Modules:
                 module_classes[0] if module_classes else None,
             )
             if module_class is not None:
+                if skip_existing and any(
+                    not getattr(existing, "_unloading", False)
+                    and existing.__class__.__name__ == module_class.__name__
+                    for existing in self.modules
+                ):
+                    logger.debug(
+                        "Skipping module %s: %s is already active",
+                        module_name,
+                        module_class.__name__,
+                    )
+                    _restore_sys_module()
+                    return None
                 ret = module_class()
             else:
                 ret = module.register(module_name)
                 if not isinstance(ret, Module):
                     raise TypeError(f"Instance is not a Module, it is {type(ret)}")
+
+            if skip_existing and any(
+                not getattr(existing, "_unloading", False)
+                and existing.__class__.__name__ == ret.__class__.__name__
+                for existing in self.modules
+            ):
+                logger.debug(
+                    "Skipping module %s: %s is already active",
+                    module_name,
+                    ret.__class__.__name__,
+                )
+                _restore_sys_module()
+                return None
 
             ret.__python_module__ = module
             if hasattr(module, "__version__"):
@@ -930,18 +1116,17 @@ class Modules:
             if not hasattr(ret, "name"):
                 ret.name = ret.strings["name"]
 
-            await self.complete_registration(ret)
+            if skip_existing:
+                registered = await self.complete_registration(ret, skip_existing=True)
+                if registered is False:
+                    _restore_sys_module()
+                    return None
+            else:
+                await self.complete_registration(ret)
             if save_fs:
                 self.save_module_fs(ret)
         except BaseException:
-            if sys.modules.get(module_name) is module:
-                if previous_module is None or (
-                    previous_instance is not None
-                    and previous_instance not in self.modules
-                ):
-                    sys.modules.pop(module_name, None)
-                else:
-                    sys.modules[module_name] = previous_module
+            _restore_sys_module()
             if ret in self.modules:
                 self.modules.remove(ret)
                 await self._shutdown_module(ret, "failed registration")
@@ -1310,15 +1495,26 @@ class Modules:
             prefixes.extend(utils.normalize_prefixes(value))
         return set(prefixes)
 
-    async def complete_registration(self, instance: Module):
+    async def complete_registration(
+        self,
+        instance: Module,
+        skip_existing: bool = False,
+    ) -> bool:
         """Complete registration of instance"""
         with contextlib.suppress(AttributeError):
             _heroku_client_id_logging_tag = copy.copy(self.client.tg_id)  # noqa: F841
 
+        if skip_existing and any(
+            not getattr(module, "_unloading", False)
+            and module.__class__.__name__ == instance.__class__.__name__
+            for module in self.modules
+        ):
+            return False
+
         instance.allmodules = self
         instance.internal_init()
 
-        for module in self.modules:
+        for module in list(self.modules):
             if module.__class__.__name__ == instance.__class__.__name__:
                 if not self._remove_core_protection and module.__origin__.startswith(
                     "<core"
@@ -1336,9 +1532,18 @@ class Modules:
                 if module in self.modules:
                     self.modules.remove(module)
 
+        if skip_existing and any(
+            not getattr(module, "_unloading", False)
+            and module.__class__.__name__ == instance.__class__.__name__
+            for module in self.modules
+        ):
+            return False
+
+        instance._ratko_ready = False
         self.modules += [instance]
         if hasattr(self, "_lookup_cache"):
             del self._lookup_cache
+        return True
 
     def _rebuild_alias_index(self) -> None:
         """Rebuild the alias lookup index from the current command table.
@@ -1501,6 +1706,9 @@ class Modules:
         with contextlib.suppress(AttributeError):
             _heroku_client_id_logging_tag = copy.copy(self.client.tg_id)  # noqa: F841
 
+        if getattr(mod, "_unloading", False) or mod not in self.modules:
+            return
+
         if from_dlmod:
             try:
                 if len(inspect.signature(mod.on_dlmod).parameters) == 2:
@@ -1509,6 +1717,9 @@ class Modules:
                     await mod.on_dlmod()
             except Exception:
                 logger.info("Can't process `on_dlmod` hook", exc_info=True)
+
+            if getattr(mod, "_unloading", False) or mod not in self.modules:
+                return
 
         try:
             if len(inspect.signature(mod.client_ready).parameters) == 2:
@@ -1544,6 +1755,9 @@ class Modules:
                 self.modules.remove(mod)
             raise
 
+        if getattr(mod, "_unloading", False) or mod not in self.modules:
+            return
+
         # Check for pack_url and load translations
         pack_url = None
         if hasattr(mod, "__source__"):
@@ -1566,6 +1780,9 @@ class Modules:
             ):
                 mod.strings.external_strings = translations
 
+        if getattr(mod, "_unloading", False) or mod not in self.modules:
+            return
+
         for _, method in utils.iter_attrs(mod):
             if isinstance(method, InfiniteLoop):
                 setattr(method, "module_instance", mod)
@@ -1583,6 +1800,7 @@ class Modules:
         self.register_watchers(mod)
         self.register_raw_handlers(mod)
         self.register_bot_update_handlers(mod)
+        mod._ratko_ready = True
 
         if pack_url and not from_dlmod:
 

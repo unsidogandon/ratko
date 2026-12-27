@@ -1310,9 +1310,18 @@ class Heroku:
 
     async def amain_wrapper(self, client: CustomTelegramClient):
         """Wrapper around amain"""
-        async with client:
+        try:
             first = True
-            me = await client.get_me()
+            is_connected = getattr(client, "is_connected", None)
+            already_connected = callable(is_connected) and bool(is_connected())
+            me = None
+            if already_connected and getattr(client, "_authorized", None) is not False:
+                me = await client.get_me()
+            if me is None:
+                await client.start()
+                me = await client.get_me()
+            if me is None:
+                raise RuntimeError("Failed to fetch authorized Telegram user")
             client._tg_id = me.id
             client.tg_id = me.id
             client.id = me.id
@@ -1323,6 +1332,8 @@ class Heroku:
 
             while await self.amain(first, client):
                 first = False
+        finally:
+            await client.disconnect()
 
     async def _badge(self, client: CustomTelegramClient):
         """Call the badge in shell"""
@@ -1331,14 +1342,18 @@ class Heroku:
                 build = "unknown"
                 upd = "Git disabled"
             else:
-                import git
 
-                with git.Repo() as repo:
-                    build = repo.head.commit.hexsha
-                    diff = repo.git.log(
-                        [f"HEAD..origin/{version.DEFAULT_BRANCH}", "--oneline"]
-                    )
-                upd = "Update required" if diff else "Up-to-date"
+                def _read_git_state() -> tuple[str, str]:
+                    import git
+
+                    with git.Repo() as repo:
+                        head_sha = repo.head.commit.hexsha
+                        diff = repo.git.log(
+                            [f"HEAD..origin/{version.DEFAULT_BRANCH}", "--oneline"]
+                        )
+                    return head_sha, "Update required" if diff else "Up-to-date"
+
+                build, upd = await utils.run_sync(_read_git_state)
             pref = client.heroku_db.get("heroku.main", "command_prefix", None)
 
             if not self.omit_log:
@@ -1435,7 +1450,18 @@ class Heroku:
             progress = self.startup_live
 
         client.parse_mode = "HTML"
-        await client.start()
+        is_connected = getattr(client, "is_connected", None)
+        already_ready = (
+            callable(is_connected)
+            and bool(is_connected())
+            and getattr(client, "_authorized", None) is not False
+            and (
+                getattr(client, "heroku_me", None) is not None
+                or getattr(client, "_authorized", None) is True
+            )
+        )
+        if not already_ready:
+            await client.start()
         if progress is not None:
             progress.stage("session connected", advance=True, stage="Session")
 
@@ -1456,19 +1482,38 @@ class Heroku:
         modules.startup_progress = progress
         client.loader = modules
 
-        # The inline bot session's MTProto handshake is network-bound:
-        # start it now so it overlaps with module loading
-        modules.inline.prewarm_bot_client()
-
         await self._add_dispatcher(client, modules, db)
         if progress is not None:
             progress.stage("dispatcher ready", advance=True, stage="Dispatcher")
 
-        await modules.register_all(None)
-        modules.send_config()
-        if progress is not None:
-            progress.stage("configuration sent", advance=True, stage="Config")
-        await modules.inline.register_manager()
+        # Stage 1: overlap inline bot startup with core module loading;
+        # external modules load asynchronously in Stage 2 (LoaderMod._update_modules).
+        inline_task = asyncio.create_task(modules.inline.register_manager())
+        inline_awaited = False
+        stage1_failed = False
+        try:
+            await modules.register_all(None, no_external=True)
+            modules.send_config()
+            if progress is not None:
+                progress.stage("configuration sent", advance=True, stage="Config")
+            inline_awaited = True
+            await inline_task
+        except BaseException:
+            stage1_failed = True
+            raise
+        finally:
+            if not inline_task.done():
+                inline_task.cancel()
+            if not inline_awaited or not inline_task.done():
+                with contextlib.suppress(BaseException):
+                    await inline_task
+            if stage1_failed:
+                stop_inline = getattr(modules.inline, "_stop", None)
+                if callable(stop_inline):
+                    with contextlib.suppress(Exception):
+                        stop_res = stop_inline()
+                        if inspect.isawaitable(stop_res):
+                            await stop_res
         if progress is not None:
             progress.stage("inline manager ready", advance=True, stage="Inline")
         await db.ensure_content_channel()
@@ -1478,15 +1523,30 @@ class Heroku:
         if progress is not None:
             progress.stage("modules initialized", advance=True, stage="Ready")
 
-        if first:
-            await self._badge(client)
-
         if progress is not None:
             progress.finalize()
             modules.startup_progress = None
             print("все ратко запустилось")
 
-        await client.run_until_disconnected()
+        badge_task = None
+        try:
+            if first:
+                badge_task = asyncio.ensure_future(self._badge(client))
+
+                def _consume_badge(task: asyncio.Future) -> None:
+                    if not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None:
+                            logging.debug("Background badge task failed: %s", exc)
+
+                badge_task.add_done_callback(_consume_badge)
+
+            await client.run_until_disconnected()
+        finally:
+            if badge_task is not None and not badge_task.done():
+                badge_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await badge_task
 
     async def _main(self):
         """Main entrypoint"""
