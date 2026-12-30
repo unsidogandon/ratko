@@ -252,12 +252,12 @@ class CommandDispatcher:
 
             return wrapped
 
-        with contextlib.suppress(Exception):
-            message.edit = wrap(message.edit)
-        with contextlib.suppress(Exception):
-            message.respond = wrap(message.respond)
-        with contextlib.suppress(Exception):
-            message.reply = wrap(message.reply)
+        for name in ("edit", "respond", "reply"):
+            try:
+                setattr(message, name, wrap(getattr(message, name)))
+            except Exception:
+                # Some message subclasses expose read-only methods.
+                continue
         message._heroku_exteragram_wrapped = True
         return message
 
@@ -485,10 +485,10 @@ class CommandDispatcher:
             and message.message.startswith(prefix * 2)
             and any(s != prefix for s in message.message)
         ):
-            possible_cmd_str = message.message[len(prefix) * 2 :]
-            possible_cmd = (
-                possible_cmd_str.strip().split(maxsplit=1)[0].split("@", maxsplit=1)[0]
-            )
+            possible_cmd_str = message.message[len(prefix) * 2 :].strip()
+            if not possible_cmd_str:
+                return False
+            possible_cmd = possible_cmd_str.split(maxsplit=1)[0].split("@", maxsplit=1)[0]
 
             _, func = self._modules.dispatch(possible_cmd)
 
@@ -918,19 +918,20 @@ class CommandDispatcher:
         # Read once per message instead of once per watcher
         bl = self._db.get_nocopy(main.__name__, "disabled_watchers", {})
         is_message = isinstance(message, Message)
-        chat_prefix = f"{chat_id}."
         bl_chats_set = set(blacklist_chats) if blacklist_chats else ()
         wl_mods_set = set(whitelist_modules) if whitelist_modules else ()
+        chat_prefix = f"{chat_id}." if bl_chats_set or wl_mods_set else None
 
+        prepared = False
         for func in self._modules.watchers:
-            modname = str(func.__self__.__class__.strings["name"])
-            mod_rules = bl.get(modname)
-            mod_key = f"{chat_prefix}{func.__self__.__module__}"
+            if chat_prefix is not None:
+                mod_key = f"{chat_prefix}{func.__self__.__module__}"
+                if mod_key in bl_chats_set or (wl_mods_set and mod_key not in wl_mods_set):
+                    continue
 
-            if (
-                mod_rules is not None
-                and is_message
-                and (
+            if bl and is_message:
+                mod_rules = bl.get(str(func.__self__.__class__.strings["name"]))
+                if mod_rules is not None and (
                     "*" in mod_rules
                     or chat_id in mod_rules
                     or "only_chats" in mod_rules
@@ -941,22 +942,22 @@ class CommandDispatcher:
                     and not message.out
                     or "in" in mod_rules
                     and message.out
-                )
-                or mod_key in bl_chats_set
-                or wl_mods_set
-                and mod_key not in wl_mods_set
-                or await self._handle_tags(event, func)
-            ):
+                ):
+                    continue
+
+            if await self._handle_tags(event, func):
                 continue
 
             # Avoid weird AttributeErrors in weird dochub modules by settings placeholder
             # of attributes
-            for placeholder in ("text", "raw_text", "out"):
-                try:
-                    if not hasattr(message, placeholder):
-                        setattr(message, placeholder, "")
-                except UnicodeDecodeError:
-                    pass
+            if not prepared:
+                for placeholder in ("text", "raw_text", "out"):
+                    try:
+                        if not hasattr(message, placeholder):
+                            setattr(message, placeholder, "")
+                    except UnicodeDecodeError:
+                        pass
+                prepared = True
 
             # Run watcher via ensure_future so in case user has a lot
             # of watchers with long actions, they can run simultaneously

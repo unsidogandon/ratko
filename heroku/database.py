@@ -1442,11 +1442,15 @@ class Database(dict):
                     f"Unsupported section value type for {owner!r}: {type(section).__name__}"
                 )
             owner_str = owner if type(owner) is str else str(owner)
+            if owner_str in owners:
+                raise sqlite3.IntegrityError("Ambiguous numeric database owner")
             owners.add(owner_str)
             for key, value in section.items():
                 if not isinstance(key, (str, int)) or isinstance(key, bool):
                     raise TypeError(f"Unsupported subkey type: {type(key).__name__}")
                 key_str = key if type(key) is str else str(key)
+                if (owner_str, key_str) in cells:
+                    raise sqlite3.IntegrityError("Ambiguous numeric database key")
                 cells[(owner_str, key_str)] = orjson.dumps(
                     value, option=orjson.OPT_NON_STR_KEYS
                 )
@@ -1490,12 +1494,18 @@ class Database(dict):
         with self._get_sqlite_lock():
             try:
                 current_cells, current_owners = self._serialize_db_cells()
+            except sqlite3.IntegrityError:
+                logger.exception("Refusing to overwrite colliding database keys")
+                return False
             except (TypeError, ValueError):
                 if not self.process_db_autofix(self):
                     self._restore_revision()
 
                 try:
                     current_cells, current_owners = self._serialize_db_cells()
+                except sqlite3.IntegrityError:
+                    logger.exception("Refusing to overwrite colliding database keys")
+                    return False
                 except (TypeError, ValueError):
                     self._restore_revision()
 
@@ -1987,6 +1997,23 @@ class Database(dict):
         """
         return self._get_raw(owner, key, default)
 
+    @staticmethod
+    def _check_numeric_key(mapping, key):
+        # JSON and SQLite store both integer keys and their decimal strings
+        # as text. Do not let a second spelling silently replace a live key.
+        if type(key) is int:
+            conflict = str(key) in mapping
+        elif type(key) is str and key and key[0] in "-0123456789":
+            try:
+                number = int(key)
+            except ValueError:
+                return
+            conflict = str(number) == key and number in mapping
+        else:
+            return
+        if conflict:
+            raise ValueError("Conflicting integer and string database keys")
+
     def set(self, owner: str, key: str, value: JSONSerializable) -> bool:
         """Set database key"""
         if type(owner) is not str and not utils.is_serializable(owner):
@@ -2011,6 +2038,8 @@ class Database(dict):
             )
 
         with self._get_sqlite_lock():
+            self._check_numeric_key(self, owner)
+            self._check_numeric_key(dict.get(self, owner, ()), key)
             super().setdefault(owner, {})[key] = value
             if type(owner) is str and type(key) is str:
                 self._dirty_keys.add((owner, key))

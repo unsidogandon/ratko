@@ -574,6 +574,12 @@ class ChannelEditVerificationTest(unittest.IsolatedAsyncioTestCase):
 
         return FakeEvent(FakeMessage())
 
+    async def test_double_prefix_followed_by_spaces_is_not_a_command(self):
+        dispatcher, _ = self._make_dispatcher([], owner_id=42)
+        event = self._make_channel_edit_event(message_id=101)
+        event.message.message = "..   "
+        self.assertFalse(await dispatcher._handle_command(event))
+
     async def test_matching_owner_channel_edit_preserves_event_and_proceeds(self):
         log_entry = SimpleNamespace(
             user_id=42,

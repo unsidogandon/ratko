@@ -259,6 +259,34 @@ def make_loader_mod(
 
 
 class RestartMessageOrderingTest(unittest.IsolatedAsyncioTestCase):
+    async def test_restart_saves_pending_settings_on_every_account(self):
+        db = FakeDB()
+        registry = make_modules_registry(db)
+        updater = make_updater_mod(registry, db)
+        updater.strings["restarting_caption"] = "{}"
+        updater.process_restart_message = AsyncMock()
+        updater._client.heroku_me = SimpleNamespace(premium=False)
+        updater.allclients = []
+        saved = []
+        for index in range(2):
+            client = SimpleNamespace(loader=make_modules_registry(), disconnect=AsyncMock())
+            updater.allclients.append(client)
+            store = {}
+            saved.append(store)
+            module = SimpleNamespace(
+                config=core_loader.ModuleConfig(core_loader.ConfigValue("value", "initial")),
+                pointer=Mock(return_value=store),
+            )
+            module.config["value"] = f"account-{index}"
+            client.loader.modules.append(module)
+        msg = SimpleNamespace(client=updater.allclients[0])
+        with patch.object(updater_module, "restart") as restart, patch.object(
+            updater_module.utils, "answer", new_callable=AsyncMock
+        ), patch.object(updater_module.logging, "getLogger", return_value=SimpleNamespace(handlers=[Mock()])):
+            await updater.restart_common(msg)
+        restart.assert_called_once()
+        self.assertEqual(saved, [{"value": "account-0"}, {"value": "account-1"}])
+
     async def _run_boot_restart_race(self, *, msg_ref, is_inline):
         db = FakeDB()
         allmodules = make_modules_registry(db)

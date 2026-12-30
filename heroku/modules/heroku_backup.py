@@ -81,7 +81,7 @@ class HerokuBackupMod(loader.Module):
                 with os.scandir(loader.LOADED_MODULES_DIR) as entries:
                     for entry in sorted(entries, key=lambda item: item.name):
                         if (
-                            entry.is_file()
+                            entry.is_file(follow_symlinks=False)
                             and not entry.name.startswith("_")
                             and entry.name.endswith(suffix)
                         ):
@@ -212,6 +212,8 @@ class HerokuBackupMod(loader.Module):
                     raise ValueError(
                         f"Unsafe module filename in archive: {info.filename!r}"
                     )
+                if not basename.endswith(f"_{self.tg_id}.py"):
+                    raise ValueError("Module does not belong to this account")
                 if basename in module_files:
                     raise ValueError(f"Duplicate module entry in archive: {basename!r}")
                 module_files[basename] = modzip.read(info)
@@ -398,6 +400,13 @@ class HerokuBackupMod(loader.Module):
             self._rollback_files(prev_files)
             raise
 
+        # A subsequent autosave or restart must not overwrite the restored DB
+        # with pending settings from the previous configuration.
+        registry = getattr(self, "allmodules", None)
+        if db_data is not None and registry is not None:
+            for mod in registry.modules + registry.libraries:
+                loader.save_module_config(mod, discard=True)
+
     async def _restore_all(self, raw_bytes: bytes) -> None:
         if not raw_bytes:
             raise ValueError("Empty backup archive")
@@ -409,9 +418,7 @@ class HerokuBackupMod(loader.Module):
         )
 
     async def _assert_backup_destination(self):
-        if not await utils.is_private_asset_channel(
-            self._client, self._content_channel_id, allow_participants=True
-        ):
+        if not await utils.is_private_asset_channel(self._client, self._content_channel_id):
             raise PermissionError(
                 "Refusing to send backup to an unsafe content channel"
             )
@@ -623,7 +630,13 @@ class HerokuBackupMod(loader.Module):
 
     @loader.callback_handler()
     async def restore(self, call: BotInlineCall):
-        if not call.data.startswith("heroku/backupall/restore"):
+        if call.data not in (
+            "heroku/backupall/restore", "heroku/backupall/restore/confirm"
+        ):
+            return
+        chat = getattr(getattr(call, "message", None), "chat", None)
+        channel_id = getattr(self, "_content_channel_id", None)
+        if not channel_id or getattr(chat, "id", None) != int(f"-100{channel_id}"):
             return
 
         if call.data == "heroku/backupall/restore/confirm":
@@ -639,7 +652,7 @@ class HerokuBackupMod(loader.Module):
 
         try:
             messages = await self._client.get_messages(
-                self._content_channel_id, ids=[call.message.message_id]
+                chat.id, ids=[call.message.message_id]
             )
             if not messages or messages[0] is None:
                 raise RuntimeError("Backup message not found")
@@ -667,20 +680,14 @@ class HerokuBackupMod(loader.Module):
 
     @staticmethod
     def _message_id(message) -> int:
-        return getattr(message, "message_id", getattr(message, "id"))
+        return getattr(message, "message_id", None) or message.id
 
     async def convert(self, call: BotInlineCall, ans, file):
         match ans:
             case "y":
                 await utils.answer(call, self.strings["converting_db"])
                 backup = self._convert(file)
-                await utils.answer_file(
-                    call,
-                    backup,
-                    caption=self.strings["backup_caption"].format(
-                        prefix=utils.escape_html(self.get_prefix())
-                    ),
-                )
+                await self._send_db_backup(call, backup)
             case _:
                 await utils.answer(
                     call,
@@ -694,7 +701,9 @@ class HerokuBackupMod(loader.Module):
             orjson.dumps(self._db, option=orjson.OPT_INDENT_2 | orjson.OPT_NON_STR_KEYS)
         )
         txt.name = f"db-backup-{datetime.datetime.now():%d-%m-%Y-%H-%M}.json"
+        await self._send_db_backup(message, txt)
 
+    async def _send_db_backup(self, message, txt):
         if not getattr(self, "_content_channel_id", None):
             self._content_channel_id = await utils.wait_for_content_channel(self._db)
 
@@ -817,12 +826,10 @@ class HerokuBackupMod(loader.Module):
         backup_topic_id = await utils.get_topic_id(self._db, "Backups")
         if not backup_topic_id:
             logger.error("Backups topic not found in database")
-            await utils.answer_file(
+            await utils.answer(
                 message,
-                archive,
-                caption=self.strings["modules_backup"].format(
-                    mods_quantity,
-                    utils.escape_html(self.get_prefix()),
+                self.strings["backup_topic_missing"].format(
+                    prefix=utils.escape_html(self.get_prefix())
                 ),
             )
             return

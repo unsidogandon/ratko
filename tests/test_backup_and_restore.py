@@ -239,7 +239,7 @@ def _make_reply_message(payload: bytes | None, *, peer_id: int = 1001):
     )
 
 
-def _make_restore_callback(payload: bytes | None, *, msg_id: int = 777, chat_id: int = 1001):
+def _make_restore_callback(payload: bytes | None, *, msg_id: int = 777, chat_id: int = -100999000):
     answered = []
 
     async def fake_call_answer(text, **kwargs):
@@ -257,6 +257,37 @@ def _make_restore_callback(payload: bytes | None, *, msg_id: int = 777, chat_id:
 
 
 class RestoreValidationAndRollbackTest(unittest.IsolatedAsyncioTestCase):
+    async def test_restore_ignores_callbacks_outside_backup_channel(self):
+        h = _make_backup_harness(self.tmpdir)
+        call, _, _ = _make_restore_callback(b"", chat_id=1001)
+        await h.mod.restore(call)
+        h.client.get_messages.assert_not_awaited()
+        h.mod.invoke.assert_not_awaited()
+
+    async def test_backup_files_never_fall_back_to_command_chat(self):
+        h = _make_backup_harness(self.tmpdir)
+        h.utils.get_topic_id.return_value = None
+        msg = SimpleNamespace(peer_id=1001)
+        await h.mod.backupmods(msg)
+        await h.mod.convert(msg, "y", "{}")
+        h.utils.answer_file.assert_not_awaited()
+        h.mod.inline.bot.send_document.assert_not_awaited()
+        h.utils.get_topic_id.return_value = 77
+        h.utils.is_private_asset_channel.return_value = False
+        with self.assertRaises(PermissionError):
+            await h.mod.backupmods(msg)
+        h.utils.is_private_asset_channel.assert_awaited_once_with(h.client, 999000)
+        h.mod.inline.bot.send_document.assert_not_awaited()
+
+    async def test_rejects_foreign_account_before_restore(self):
+        h = _make_backup_harness(self.tmpdir, tg_id=123)
+        manifest = ("db_mods.json", b"{}")
+        other = h.loaded_mods_dir / "Other_9123.py"
+        other.write_bytes(b"original")
+        with self.assertRaisesRegex(ValueError, "account"):
+            h.mod._read_modules(_make_zip_bytes([manifest, (other.name, b"changed")]))
+        self.assertEqual(other.read_bytes(), b"original")
+
     def setUp(self):
         self.tmpdir = Path(tempfile.mkdtemp(prefix="ratko-backup-test-"))
 

@@ -57,14 +57,15 @@ _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
     re.S,
 )
-_BOT_LIKE_TOKEN_RE = re.compile(r"\b\d{5,16}:[A-Za-z0-9_-]{30,}\b")
-_API_TOKEN_RE = re.compile(r"\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{16,}\b")
+_BOT_LIKE_TOKEN_RE = re.compile(r"(?<!\d)\d{5,16}:[A-Za-z0-9_-]{30,}")
+_API_TOKEN_RE = re.compile(r"\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{16,}")
 _AUTH_HEADER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9+/_.=-]+")
 _URL_CREDENTIALS_RE = re.compile(r"(\w+://)[^\s/@]+:[^\s/@]+@")
 _KEY_VALUE_SECRET_RE = re.compile(
-    r"(?i)([\"']?(?:[\w.-]*(?:token|password|passwd|secret|api_key|api_hash|"
-    r"auth_key|session_string|basic_auth))[\"']?\s*[:=]\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s&,;<>]+)"
+    r"(?i)((?<![\w.-])[\"']?[\w.-]*(?:token|password|passwd|secret|api_?key|api_?hash|"
+    r"auth_?key|string_?session|session_?string|private_?key|basic_auth|"
+    r"redis_uri|redis_url|database_url|db_uri|credentials)[\"']?\s*[:=]\s*)"
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,;<>]+)"""
 )
 
 
@@ -168,9 +169,11 @@ def register_secrets(data):
 
 
 def register_secret_if_named(key, value):
-    """Single-key check for hot paths (db.set): no recursion into containers"""
+    """Inspect nested module settings when saved via a config pointer."""
     if _secret_names.search(str(key)):
         register_secret(value)
+    elif key == "__config__":
+        register_secrets(value)
 
 
 def redact(text, heuristics=True):

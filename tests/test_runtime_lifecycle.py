@@ -109,6 +109,7 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
             "re": re, "Path": Path, "Module": Module, "logger": Mock(),
             "main": SimpleNamespace(_atomic_write_text=atomic_write_text),
             "utils": SimpleNamespace(iter_module_attrs=lambda obj: []),
+            "save_module_config": Mock(),
             "InfiniteLoop": type("InfiniteLoop", (), {}),
             "MODULES_LANGPACKS_PATH": Path("unused"),
         }

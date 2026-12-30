@@ -847,6 +847,10 @@ class RedactPipelineTest(unittest.TestCase):
 
     def test_pattern_based_redaction_still_works(self):
         redact = self.namespace["redact"]
+        token = "123456:" + "a" * 29 + "-"
+        self.assertEqual(redact(f"/bot{token}/getMe"), "/bot[REDACTED]/getMe")
+        self.assertEqual(redact('apiKey="foo\\" bar"'), 'apiKey=[REDACTED]')
+        self.assertEqual(redact("string_session: sensitive"), "string_session: [REDACTED]")
         self.assertEqual(
             redact("pk = 123456:ABCDEF-ghijklmnopqrstuvwxyz123456"),
             "pk = [REDACTED]",
@@ -982,11 +986,16 @@ class ConfigAutosaverTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.config_type = type("ModuleConfig", (), {})
         self.library_type = type("Library", (), {})
+        save_config = load_definition(
+            "heroku/loader.py", "save_module_config",
+            {"ModuleConfig": self.config_type, "Library": self.library_type},
+        )
         self.autosave = load_definition(
             "heroku/modules/loader.py",
             "LoaderMod._config_autosaver",
-            {"loader": SimpleNamespace(ModuleConfig=self.config_type, Library=self.library_type)},
+            {"loader": SimpleNamespace(save_module_config=save_config)},
         )
+        self.save_config = save_config
         self.db = Mock()
         self.loader = SimpleNamespace(
             allmodules=SimpleNamespace(modules=[], libraries=[]), _db=self.db
@@ -1011,6 +1020,12 @@ class ConfigAutosaverTest(unittest.IsolatedAsyncioTestCase):
         module.pointer.return_value.update.assert_called_once_with({"first": 1, "second": 2})
         self.assertFalse(hasattr(module.config._config["first"], "_save_marker"))
         self.db.save.assert_called_once_with(_incremental=True)
+
+    async def test_restore_discards_old_pending_settings_before_restart(self):
+        module = self.make_module()
+        self.save_config(module, discard=True)
+        self.assertFalse(self.save_config(module))
+        module.pointer.assert_not_called()
 
     async def test_library_config_uses_its_own_pointer(self):
         module = self.make_module(library=True)
@@ -1640,6 +1655,11 @@ class RegisterSecretsIterativeTest(unittest.TestCase):
             "redact",
         ):
             load_definition("heroku/_internal.py", name, self.namespace)
+
+    def test_config_pointer_registers_nested_secret_values(self):
+        register = load_definition("heroku/_internal.py", "register_secret_if_named", self.namespace)
+        register("__config__", {"remote": {"api_key": "private-example-value"}})
+        self.assertEqual(self.namespace["redact"]("private-example-value"), "[REDACTED]")
 
     def test_iterative_register_secrets_handles_nested_primitives_and_sorts_once(self):
         payload = {

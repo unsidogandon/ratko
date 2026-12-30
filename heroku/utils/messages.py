@@ -158,11 +158,13 @@ def mime_type(message: Message) -> str:
     :param message: Message with document
     :return: Mime type or empty string if not present
     """
-    return (
-        ""
-        if not isinstance(message, Message) or not getattr(message, "media", False)
-        else getattr(getattr(message, "media", False), "mime_type", False) or ""
-    )
+    if not isinstance(message, Message) or not (media := message.media):
+        return ""
+    if isinstance(media, MessageMediaPhoto):
+        return "image/jpeg"
+    if isinstance(media, MessageMediaDocument):
+        return getattr(media.document, "mime_type", None) or ""
+    return getattr(media, "mime_type", None) or ""
 
 
 async def get_message_link(

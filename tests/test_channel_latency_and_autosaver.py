@@ -341,6 +341,16 @@ class BroadcastChannelEditCacheTest(unittest.IsolatedAsyncioTestCase):
 
 
 class HandleIncomingBlocklistTest(unittest.IsolatedAsyncioTestCase):
+    async def test_module_filters_still_apply_before_tags(self):
+        for rules in (
+            {"blacklist_chats": ["1234567890.dummy.watch"]},
+            {"whitelist_modules": ["1234567890.other.watch"]},
+        ):
+            dispatcher, _ = self._make_dispatcher(rules)
+            await dispatcher.handle_incoming(self._make_event(-1001234567890))
+            dispatcher._handle_tags.assert_not_awaited()
+            dispatcher.future_dispatcher.assert_not_called()
+
     def _make_dispatcher(self, db_data):
         dispatcher = object.__new__(CommandDispatcher)
         dispatcher._db = _FakeDB({"heroku.main": db_data})

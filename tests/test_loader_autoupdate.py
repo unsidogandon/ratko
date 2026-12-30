@@ -191,6 +191,22 @@ def make_loader_mod(todo, auto_update, secure_boot=False):
 
 
 class AutoUpdateModulesGateTest(unittest.IsolatedAsyncioTestCase):
+    async def test_clear_modules_only_removes_current_account(self):
+        updater = SimpleNamespace(restart_common=AsyncMock())
+        mod = make_real_loader_mod(make_modules_registry(tg_id=123), updater=updater)
+        mod.strings["all_modules_deleted"] = "done"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            core_loader, "LOADED_MODULES_DIR", tmp
+        ), patch.object(loader_module.utils, "answer", new_callable=AsyncMock):
+            root = Path(tmp)
+            keep = {"Other_9123.py", "Other_456.py", "notes.txt", "_hidden_123.py"}
+            for name in keep | {"Mine_123.py"}:
+                (root / name).touch()
+            (root / "bytecode-cache").mkdir()
+            await mod._inline__clearmodules(None)
+            self.assertEqual({p.name for p in root.iterdir()}, keep | {"bytecode-cache"})
+            updater.restart_common.assert_awaited_once()
+
     async def test_disabled_skips_download_and_db_map_update(self):
         todo = {"WhoisMod": "https://example.com/whois.py"}
         mod = make_loader_mod(todo, auto_update=False)

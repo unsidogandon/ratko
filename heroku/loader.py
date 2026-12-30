@@ -381,6 +381,26 @@ def _iter_module_files(
         ]
 
 
+def save_module_config(mod, *, discard=False) -> bool:
+    """Transfer pending settings to the DB, or discard stale values after restore."""
+    config = getattr(mod, "config", None)
+    if not isinstance(config, ModuleConfig):
+        return False
+    updates = {
+        name: option.value
+        for name, option in config._config.items()
+        if hasattr(option, "_save_marker")
+    }
+    if not updates:
+        return False
+    if not discard:
+        pointer = mod._lib_pointer if isinstance(mod, Library) else mod.pointer
+        pointer("__config__", {}).update(updates)
+    for name in updates:
+        del config._config[name]._save_marker
+    return not discard
+
+
 def translatable_docstring(cls):
     """Decorator that makes triple-quote docstrings translatable"""
 
@@ -1532,6 +1552,8 @@ class Modules:
                     )
 
                 logger.debug("Removing module %s for update", module)
+                if getattr(module, "_ratko_ready", False):
+                    save_module_config(module)
                 await self._shutdown_module(module, "update")
                 if module in self.modules:
                     self.modules.remove(module)

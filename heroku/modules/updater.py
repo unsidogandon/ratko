@@ -496,6 +496,17 @@ class UpdaterMod(loader.Module):
         else:
             message = msg_obj
 
+        # Restart replaces the whole process. Capture pending settings on every
+        # account before the DB exit flushers run, even between autosave ticks.
+        for client in self.allclients:
+            registry = getattr(client, "loader", None)
+            if registry is not None:
+                for mod in registry.modules + registry.libraries:
+                    try:
+                        loader.save_module_config(mod)
+                    except Exception:
+                        logger.exception("Failed to save settings for %s", type(mod).__name__)
+
         if secure_boot:
             self._db.set(loader.__name__, "secure_boot", True)
 

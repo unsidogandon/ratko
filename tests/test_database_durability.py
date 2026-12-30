@@ -152,6 +152,22 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(db.close)
         return db
 
+    async def test_numeric_collisions_do_not_replace_stored_values(self):
+        db = self.make_db()
+        db.set(1, "k", "first")
+        db.set("module", "-2", "second")
+        db.set("module", "01", "leading zero")
+        db.set("module", 1, "integer")
+        self.assertTrue(db.save())
+        with self.assertRaises(ValueError):
+            db.set("1", "k", "other")
+        with self.assertRaises(ValueError):
+            db.set("module", -2, "other")
+        db["module"][-2] = "direct edit"
+        self.assertFalse(db.save())
+        self.assertEqual(read_sqlite_kv(db._db_file)["module"]["-2"], "second")
+        self.assertEqual(read_sqlite_kv(db._db_file)["module"]["01"], "leading zero")
+
     async def test_corrupt_local_db_backs_up_with_sidecars_and_0600_and_blocks_writes(self):
         db = self.make_db()
         original = b"{not a valid sqlite database"

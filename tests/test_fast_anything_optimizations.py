@@ -249,6 +249,22 @@ class LoggingRingBufferTest(unittest.TestCase):
 
 
 class DispatcherTagsOptimizationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_media_filters_read_telegram_media_wrappers(self):
+        from herokutl.tl.types import MessageMediaDocument, MessageMediaPhoto
+
+        dispatcher = object.__new__(CommandDispatcher)
+        msg = Message(id=1, peer_id=PeerChannel(123), message="")
+        for media, kind in (
+            (MessageMediaPhoto(), "photos"),
+            (MessageMediaDocument(document=SimpleNamespace(mime_type="video/mp4")), "videos"),
+            (MessageMediaDocument(document=SimpleNamespace(mime_type="audio/mpeg")), "audios"),
+        ):
+            msg.media = media
+            self.assertFalse(await dispatcher._handle_tags(msg, SimpleNamespace(**{f"only_{kind}": True})))
+            self.assertTrue(await dispatcher._handle_tags(msg, SimpleNamespace(**{f"no_{kind}": True})))
+        msg.media = MessageMediaDocument()
+        self.assertEqual(messages.mime_type(msg), "")
+
     async def test_tag_ordering_and_dynamic_mutation(self):
         dispatcher = object.__new__(CommandDispatcher)
 

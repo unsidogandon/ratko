@@ -157,30 +157,8 @@ class LoaderMod(loader.Module):
     async def _config_autosaver(self):
         saved_any = False
         for mod in self.allmodules.modules + self.allmodules.libraries:
-            if (
-                not hasattr(mod, "config")
-                or not mod.config
-                or not isinstance(mod.config, loader.ModuleConfig)
-            ):
-                continue
-
-            updates = {
-                option: config.value
-                for option, config in mod.config._config.items()
-                if hasattr(config, "_save_marker")
-            }
-            if not updates:
-                continue
-
-            pointer = (
-                mod._lib_pointer
-                if isinstance(mod, loader.Library)
-                else mod.pointer
-            )
-            pointer("__config__", {}).update(updates)
-            for option in updates:
-                delattr(mod.config._config[option], "_save_marker")
-            saved_any = True
+            if loader.save_module_config(mod):
+                saved_any = True
 
         # PointerDict.update marks changed cells. Still sync direct nested edits
         # every ~60s, even when config values change on every tick.
@@ -2033,14 +2011,17 @@ class LoaderMod(loader.Module):
         await utils.answer(message, self.strings["repo_deleted"].format(args))
 
     async def _inline__clearmodules(self, call: InlineCall):
+        # Multiple accounts share this directory, including bytecode and packs.
+        suffix = f"_{self._client.tg_id}.py"
+        with os.scandir(loader.LOADED_MODULES_DIR) as entries:
+            for entry in entries:
+                if not entry.name.endswith(suffix) or entry.name.startswith("_"):
+                    continue
+                if entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(entry.path)
+
         self.set("loaded_modules", {})
-
-        for file in os.scandir(loader.LOADED_MODULES_DIR):
-            try:
-                os.remove(file.path)
-            except Exception:
-                logger.debug("Failed to remove %s", file.path, exc_info=True)
-
         await utils.answer(call, self.strings["all_modules_deleted"])
         await self.lookup("Updater").restart_common(call)
 

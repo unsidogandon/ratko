@@ -1,13 +1,13 @@
-herokutl @ git+https://github.com/unsidogandon/ratko-tl@2.3.9
+herokutl @ git+https://github.com/unsidogandon/ratko-tl@2.3.10
 pyaes
 cryptg
 isal
-gitpython==3.1.50
+gitpython==3.2.1
 deep-translator
 meval==2.5
-aiohttp==3.13.5
+aiohttp==3.14.5
 requests==2.33.1
-certifi==2024.8.30
+certifi==2026.11.20
 grapheme==0.6.0
 emoji>=1.7
 psutil==6.0.0
