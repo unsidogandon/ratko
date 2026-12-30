@@ -10,6 +10,8 @@ import collections
 from dataclasses import dataclass
 from datetime import date, datetime, time as dt_time, timezone
 import enum
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,6 +23,7 @@ import orjson
 # resolved when heroku.main is imported first (as the entry point does)
 import heroku.main  # noqa: F401
 from heroku import loader, security
+from heroku.database import Database
 from heroku.dispatcher import CommandDispatcher
 from heroku.modules.loader import LoaderMod
 from heroku.security import (
@@ -53,8 +56,9 @@ class _FakeDB(dict):
             section[key] = default
         return section[key]
 
-    def save(self):
+    def save(self, *, _incremental=False):
         self.save_calls += 1
+        self.last_incremental = _incremental
         return True
 
 
@@ -547,7 +551,33 @@ class ConfigAutosaverThrottleTest(unittest.IsolatedAsyncioTestCase):
             pointer=MagicMock(side_effect=lambda key, default=None: backing),
         )
 
-    async def test_marked_config_saves_immediately_and_resets_idle_counter(self):
+    async def test_continuous_updates_still_flush_direct_sqlite_edits(self):
+        mod = self._make_loader_mod()
+        target = self._make_module()
+        mod.allmodules.modules.append(target)
+        with tempfile.TemporaryDirectory() as root, patch("heroku.database.register_exit_flusher"):
+            db = mod._db = Database(None)
+            db._db_file = str(Path(root) / "config.db")
+            target.pointer = lambda key, default: db.pointer("mod", key, default)
+            try:
+                db["legacy"] = {"nested": [1]}
+                self.assertTrue(db.save())
+                db["legacy"]["nested"].append(2)
+                with patch.object(db, "_serialize_db_cells", wraps=db._serialize_db_cells) as full:
+                    for tick in range(1, 21):
+                        option = target.config._config["opt"]
+                        option.value = str(tick)
+                        option._save_marker = True
+                        await mod._config_autosaver.func(mod)
+                        rows = db._ensure_conn().execute("SELECT owner, value FROM kv")
+                        saved = {owner: orjson.loads(blob) for owner, blob in rows}
+                        self.assertEqual(saved["mod"], {"opt": option.value})
+                        self.assertEqual(saved["legacy"], [1] if tick < 20 else [1, 2])
+                    full.assert_called_once()
+            finally:
+                db.close()
+
+    async def test_marked_config_flushes_without_delaying_full_sync(self):
         loader_mod = self._make_loader_mod()
         target = self._make_module(marked=False)
         loader_mod.allmodules.modules.append(target)
@@ -557,25 +587,26 @@ class ConfigAutosaverThrottleTest(unittest.IsolatedAsyncioTestCase):
         for _ in range(10):
             await autosaver(loader_mod)
         self.assertEqual(loader_mod._db.save_calls, 0)
-        self.assertEqual(loader_mod._autosave_idle_ticks, 10)
+        self.assertEqual(loader_mod._autosave_ticks, 10)
 
-        # Mark config dirty -> saves immediately and resets idle counter
+        # Mark config dirty -> saves immediately without moving the full sync.
         target.config._config["opt"].value = "updated"
         target.config._config["opt"]._save_marker = True
         await autosaver(loader_mod)
 
         self.assertEqual(loader_mod._db.save_calls, 1)
-        self.assertEqual(loader_mod._autosave_idle_ticks, 0)
+        self.assertTrue(loader_mod._db.last_incremental)
         self.assertFalse(hasattr(target.config._config["opt"], "_save_marker"))
 
-        # Next 19 idle ticks skip save; 20th triggers periodic fallback save
-        for _ in range(19):
+        # Tick 20 still triggers the periodic fallback.
+        for _ in range(8):
             await autosaver(loader_mod)
         self.assertEqual(loader_mod._db.save_calls, 1)
 
         await autosaver(loader_mod)
         self.assertEqual(loader_mod._db.save_calls, 2)
-        self.assertEqual(loader_mod._autosave_idle_ticks, 0)
+        self.assertFalse(loader_mod._db.last_incremental)
+        self.assertEqual(loader_mod._autosave_ticks, 0)
 
 
 if __name__ == "__main__":

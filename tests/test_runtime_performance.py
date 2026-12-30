@@ -772,6 +772,18 @@ class UserPrefixesTest(unittest.TestCase):
     def test_empty_db_falls_back_to_the_dot_prefix(self):
         self.assertEqual(self.user_prefixes(self.make_db(), "heroku.main"), ["."])
 
+    def test_single_prefix_layout_and_multi_prefix_priority(self):
+        match = load_definition("heroku/utils/args.py", "match_prefix", self.namespace)
+        layout = str.maketrans("a", "ф")
+        db = self.make_db(command_prefix="a", command_prefixes={"42": []})
+        prefixes = self.user_prefixes(db, "heroku.main", 42, 1)
+        self.assertEqual(match("фhelp", prefixes, layout), ("a", True))
+        self.assertEqual(match("ahelp", prefixes, layout), ("a", False))
+        self.assertEqual(match("help", prefixes, layout), (None, False))
+        self.assertEqual(match("aahelp", ["a", "aa"], layout), ("aa", False))
+        self.assertEqual(match("фhelp", ["a", "ф"], layout), ("ф", False))
+        self.assertEqual(self.user_prefixes(self.make_db(command_prefix=""), "ns"), ["."])
+
     def test_primary_and_alias_prefixes_are_combined_and_deduplicated(self):
         db = self.make_db(command_prefix="!", command_prefix_aliases=[".", "!", ""])
         self.assertEqual(self.user_prefixes(db, "heroku.main"), ["!", "."])
@@ -998,7 +1010,7 @@ class ConfigAutosaverTest(unittest.IsolatedAsyncioTestCase):
         module.pointer.assert_called_once_with("__config__", {})
         module.pointer.return_value.update.assert_called_once_with({"first": 1, "second": 2})
         self.assertFalse(hasattr(module.config._config["first"], "_save_marker"))
-        self.db.save.assert_called_once()
+        self.db.save.assert_called_once_with(_incremental=True)
 
     async def test_library_config_uses_its_own_pointer(self):
         module = self.make_module(library=True)

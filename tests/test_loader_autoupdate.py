@@ -104,7 +104,7 @@ def make_real_loader_mod(allmodules, db=None, *, auto_update=False, settings=Non
     mod._secure_boot = False
     mod._links_cache = {}
     mod._storage = SimpleNamespace(fetch=AsyncMock())
-    mod._autosave_idle_ticks = 0
+    mod._autosave_ticks = 0
     mod._config_autosaver = None
     mod._db = db
     mod.db = db

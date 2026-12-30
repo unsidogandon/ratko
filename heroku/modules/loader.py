@@ -82,7 +82,7 @@ class LoaderMod(loader.Module):
         self._skip_update_modules = False
         self._links_cache = {}
         self._storage: RemoteStorage = None
-        self._autosave_idle_ticks = 0
+        self._autosave_ticks = 0
 
         self.config = loader.ModuleConfig(
             loader.ConfigValue(
@@ -182,17 +182,14 @@ class LoaderMod(loader.Module):
                 delattr(mod.config._config[option], "_save_marker")
             saved_any = True
 
-        # Flush immediately when ModuleConfig values changed; otherwise only run
-        # the legacy direct-dict-mutation fallback every 20 ticks (~60s) instead
-        # of serializing the whole DB every 3s.
-        if saved_any:
-            self._autosave_idle_ticks = 0
+        # PointerDict.update marks changed cells. Still sync direct nested edits
+        # every ~60s, even when config values change on every tick.
+        self._autosave_ticks = getattr(self, "_autosave_ticks", 0) + 1
+        if self._autosave_ticks >= 20:
+            self._autosave_ticks = 0
             self._db.save()
-        else:
-            self._autosave_idle_ticks = getattr(self, "_autosave_idle_ticks", 0) + 1
-            if self._autosave_idle_ticks >= 20:
-                self._autosave_idle_ticks = 0
-                self._db.save()
+        elif saved_any:
+            self._db.save(_incremental=True)
 
     def update_modules_in_db(self):
         if self.allmodules.secure_boot:

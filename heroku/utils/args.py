@@ -186,19 +186,28 @@ def user_prefixes(db, namespace, user_id=None, self_id=None):
     # implement get() keep working
     getter = getattr(db, "get_nocopy", None) or db.get
     primary = getter(namespace, "command_prefix", ".")
-    defaults = normalize_prefixes(primary) + normalize_prefixes(
-        getter(namespace, "command_prefix_aliases", [])
-    )
-    defaults = normalize_prefixes(defaults) or ["."]
+    aliases = getter(namespace, "command_prefix_aliases", [])
+    if type(primary) is str and not aliases:
+        defaults = [primary or "."]
+    else:
+        defaults = normalize_prefixes(
+            normalize_prefixes(primary) + normalize_prefixes(aliases)
+        ) or ["."]
     if user_id is None or user_id == self_id:
         return defaults
     personal = getter(namespace, "command_prefixes", {}).get(str(user_id))
+    if not personal:
+        return defaults
     return normalize_prefixes(personal) or defaults
 
 
 def match_prefix(text, prefixes, translation):
     """Find the prefix the text starts with (also tries the switch-layout form)"""
-    ordered = sorted(prefixes, key=len, reverse=True)
+    ordered = (
+        prefixes
+        if type(prefixes) is list and len(prefixes) == 1
+        else sorted(prefixes, key=len, reverse=True)
+    )
     for prefix in ordered:
         if text.startswith(prefix):
             return prefix, False
