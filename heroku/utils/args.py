@@ -31,6 +31,25 @@ def iter_attrs(obj: typing.Any, /) -> list[tuple[str, typing.Any]]:
     return ((attr, getattr(obj, attr)) for attr in dir(obj))
 
 
+def iter_module_attrs(obj):
+    """Skip computed handler dictionaries when looking for loops and handlers."""
+    from ..types import Module
+
+    cls = type(obj)
+    if not isinstance(obj, Module) or cls.__getattribute__ is not object.__getattribute__:
+        yield from iter_attrs(obj)
+        return
+
+    for name in dir(obj):
+        if name in {
+            "commands", "heroku_commands", "watchers", "heroku_watchers",
+            "inline_handlers", "heroku_inline_handlers",
+            "callback_handlers", "heroku_callback_handlers",
+        } and inspect.getattr_static(cls, name) is getattr(Module, name):
+            continue
+        yield name, getattr(obj, name)
+
+
 def validate_html(html: str) -> str:
     """
     Removes broken tags from html

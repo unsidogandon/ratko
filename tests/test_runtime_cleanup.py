@@ -220,7 +220,7 @@ class RegistryLifecycleTest(unittest.IsolatedAsyncioTestCase):
             "copy": copy,
             "contextlib": contextlib,
             "partial": functools.partial,
-            "utils": SimpleNamespace(iter_attrs=lambda obj: obj.attributes),
+            "utils": SimpleNamespace(iter_module_attrs=lambda obj: obj.attributes),
         }
         registry_type = type("Registry", (), {})
         for name in (

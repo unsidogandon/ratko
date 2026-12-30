@@ -151,7 +151,7 @@ def _cached_compile(source: bytes, filename: str):
 class StringLoader(SourceLoader):
     """Load a python module/file from a string"""
 
-    def __init__(self, data: str, origin: str):
+    def __init__(self, data: str | bytes, origin: str):
         self.data = data.encode("utf-8") if isinstance(data, str) else data
         self.origin = origin
 

@@ -889,11 +889,14 @@ class Modules:
 
                 logger.debug("Loading %s from filesystem", module_name)
 
+                # StringLoader takes bytes. Keep read_text's newline normalization;
+                # register_module decodes and validates UTF-8 before execution.
+                source = Path(mod).read_bytes()
+                if b"\r" in source:
+                    source = source.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
                 spec = importlib.machinery.ModuleSpec(
                     module_name,
-                    StringLoader(
-                        Path(mod).read_text(encoding="utf-8"), user_friendly_origin
-                    ),
+                    StringLoader(source, user_friendly_origin),
                     origin=user_friendly_origin,
                 )
 
@@ -955,15 +958,16 @@ class Modules:
             _heroku_client_id_logging_tag = copy.copy(self.client.tg_id)  # noqa: F841
 
         previous_module = sys.modules.get(module_name)
-        previous_instance = next(
-            (
-                instance
-                for instance in self.modules
-                if previous_module is not None
-                and getattr(instance, "__python_module__", None) is previous_module
-            ),
-            None,
-        )
+        previous_instance = None
+        if previous_module is not None:
+            previous_instance = next(
+                (
+                    instance
+                    for instance in self.modules
+                    if getattr(instance, "__python_module__", None) is previous_module
+                ),
+                None,
+            )
         if skip_existing and previous_module is not None and any(
             not getattr(instance, "_unloading", False)
             and (
@@ -1185,7 +1189,7 @@ class Modules:
         """Register event handlers for a module"""
         if self._is_module_disabled(instance):
             return
-        for name, handler in utils.iter_attrs(instance):
+        for name, handler in utils.iter_module_attrs(instance):
             if getattr(handler, "is_raw_handler", False):
                 self.client.dispatcher.raw_handlers.append(handler)
                 logger.debug(
@@ -1199,7 +1203,7 @@ class Modules:
         """Register bot update handlers for a module"""
         if self._is_module_disabled(instance):
             return
-        for name, handler in utils.iter_attrs(instance):
+        for name, handler in utils.iter_module_attrs(instance):
             if not getattr(handler, "is_bot_update_handler", False):
                 continue
 
@@ -1219,7 +1223,7 @@ class Modules:
 
     def unregister_bot_update_handlers(self, instance: Module, purpose: str):
         """Unregister bot update handlers for a module"""
-        for name, handler in utils.iter_attrs(instance):
+        for name, handler in utils.iter_module_attrs(instance):
             if not getattr(handler, "is_bot_update_handler", False):
                 continue
 
@@ -1551,8 +1555,12 @@ class Modules:
         Mirrors the former find_alias linear scan exactly: first command
         in self.commands iteration order wins for a given alias.
         """
+        from types import MethodType
+
         alias_index = {}
         for command_name, _command in self.commands.items():
+            if type(_command) is MethodType:
+                _command = _command.__func__
             aliases = getattr(_command, "aliases", None) or []
             if not aliases and getattr(_command, "alias", None):
                 aliases = [_command.alias]
@@ -1760,7 +1768,11 @@ class Modules:
 
         # Check for pack_url and load translations
         pack_url = None
-        if hasattr(mod, "__source__"):
+        # Avoid splitting large sources without a marker. Preserve the legacy
+        # parser's support for spaces anywhere in the directive.
+        if hasattr(mod, "__source__") and re.search(
+            r"# *p *a *c *k *u *r *l *:", mod.__source__
+        ):
             pack_url = next(
                 (
                     line.replace(" ", "").split("#packurl:", maxsplit=1)[1]
@@ -1783,7 +1795,7 @@ class Modules:
         if getattr(mod, "_unloading", False) or mod not in self.modules:
             return
 
-        for _, method in utils.iter_attrs(mod):
+        for _, method in utils.iter_module_attrs(mod):
             if isinstance(method, InfiniteLoop):
                 setattr(method, "module_instance", mod)
 
@@ -1930,7 +1942,7 @@ class Modules:
                 )
 
         tasks = set(getattr(module, "_managed_tasks", ()))
-        for _, method in utils.iter_attrs(module):
+        for _, method in utils.iter_module_attrs(module):
             if isinstance(method, InfiniteLoop):
                 method.status = False
                 if method._task is not None:
@@ -1950,7 +1962,7 @@ class Modules:
         )
 
     def unregister_loops(self, instance: Module, purpose: str):
-        for name, method in utils.iter_attrs(instance):
+        for name, method in utils.iter_module_attrs(instance):
             if isinstance(method, InfiniteLoop):
                 logger.debug(
                     "Stopping loop for %s in module %s, method %s",

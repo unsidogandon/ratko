@@ -108,7 +108,7 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
             "importlib": importlib, "inspect": inspect, "sys": sys, "os": os,
             "re": re, "Path": Path, "Module": Module, "logger": Mock(),
             "main": SimpleNamespace(_atomic_write_text=atomic_write_text),
-            "utils": SimpleNamespace(iter_attrs=lambda obj: []),
+            "utils": SimpleNamespace(iter_module_attrs=lambda obj: []),
             "InfiniteLoop": type("InfiniteLoop", (), {}),
             "MODULES_LANGPACKS_PATH": Path("unused"),
         }
@@ -360,7 +360,7 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_packurl_is_fetched_once_during_manual_loading(self):
         module = await self.register()
-        module.__source__ += "\n#packurl: https://example.invalid/pack.yml"
+        module.__source__ += "\n  # pack url : https://example.invalid/pack.yml"
         module.strings = SimpleNamespace()
         await self.registry.send_ready_one(module, from_dlmod=True)
         fetch = self.registry.translator.load_module_translations
@@ -917,7 +917,7 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         scam_err = self.namespace["ScamDetectionError"]("scam")
         answer = AsyncMock()
         self.namespace["utils"] = SimpleNamespace(
-            iter_attrs=lambda obj: [],
+            iter_module_attrs=lambda obj: [],
             answer=answer,
             escape_html=html.escape,
         )
