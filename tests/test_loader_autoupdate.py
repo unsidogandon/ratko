@@ -207,6 +207,48 @@ class AutoUpdateModulesGateTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({p.name for p in root.iterdir()}, keep | {"bytecode-cache"})
             updater.restart_common.assert_awaited_once()
 
+    async def test_clear_modules_continues_on_permission_error_and_clears_db(self):
+        db = FakeDB(
+            {
+                (
+                    "LoaderMod",
+                    "loaded_modules",
+                ): {
+                    "Locked": "https://example.com/locked.py",
+                    "Removable": "https://example.com/removable.py",
+                }
+            }
+        )
+        updater = SimpleNamespace(restart_common=AsyncMock())
+        mod = make_real_loader_mod(make_modules_registry(db=db, tg_id=123), db=db, updater=updater)
+        mod.strings["all_modules_deleted"] = "done"
+
+        real_remove = loader_module.os.remove
+
+        def flaky_remove(path):
+            if Path(path).name == "Locked_123.py":
+                raise PermissionError("locked file")
+            return real_remove(path)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            core_loader, "LOADED_MODULES_DIR", tmp
+        ), patch.object(
+            loader_module.os, "remove", side_effect=flaky_remove
+        ), patch.object(
+            loader_module.logger, "warning"
+        ) as warn_log, patch.object(
+            loader_module.utils, "answer", new_callable=AsyncMock
+        ) as answer_mock:
+            root = Path(tmp)
+            for name in ("Locked_123.py", "Removable_123.py", "Other_456.py"):
+                (root / name).touch()
+            await mod._inline__clearmodules(None)
+            self.assertEqual({p.name for p in root.iterdir()}, {"Locked_123.py", "Other_456.py"})
+            self.assertEqual(db.get("LoaderMod", "loaded_modules"), {})
+            warn_log.assert_called_once()
+            answer_mock.assert_awaited_once_with(None, "done")
+            updater.restart_common.assert_awaited_once_with(None)
+
     async def test_disabled_skips_download_and_db_map_update(self):
         todo = {"WhoisMod": "https://example.com/whois.py"}
         mod = make_loader_mod(todo, auto_update=False)

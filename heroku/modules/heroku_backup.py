@@ -27,7 +27,7 @@ import orjson
 
 from pathlib import Path, PurePosixPath
 
-from herokutl.tl.types import Message
+from herokutl.tl.types import Message, PeerChannel
 
 from .. import loader, main, utils
 from ..inline.types import BotInlineCall
@@ -208,7 +208,7 @@ class HerokuBackupMod(loader.Module):
                 basename = posix_path.name
                 if not basename.endswith(".py"):
                     continue
-                if basename.startswith("."):
+                if basename.startswith((".", "_")):
                     raise ValueError(
                         f"Unsafe module filename in archive: {info.filename!r}"
                     )
@@ -351,6 +351,8 @@ class HerokuBackupMod(loader.Module):
                 self._rollback_files(prev_files)
                 raise
 
+        discarded_options: list[tuple[object, object]] = []
+        registry = getattr(self, "allmodules", None)
         try:
             self._cancel_pending_db_save()
 
@@ -371,11 +373,35 @@ class HerokuBackupMod(loader.Module):
             if hasattr(self._db, "_last_saved_data"):
                 self._db._last_saved_data = None
 
+            # Discard stale pending config markers BEFORE awaiting persistence so
+            # _config_autosaver cannot flush old settings into the restored DB
+            # while an async save (e.g. Redis) is in flight.
+            if db_data is not None and registry is not None:
+                for mod in registry.modules + registry.libraries:
+                    config = getattr(mod, "config", None)
+                    config_map = getattr(config, "_config", None)
+                    marked = (
+                        [
+                            (option, getattr(option, "_save_marker"))
+                            for option in config_map.values()
+                            if hasattr(option, "_save_marker")
+                        ]
+                        if isinstance(config_map, dict)
+                        else []
+                    )
+                    loader.save_module_config(mod, discard=True)
+                    for option, marker in marked:
+                        if not hasattr(option, "_save_marker"):
+                            discarded_options.append((option, marker))
+
             saved = await self._persist_db()
             if not saved:
                 raise RuntimeError("Failed to save restored database")
             self._cancel_pending_db_save()
         except Exception:
+            for option, marker in discarded_options:
+                if not hasattr(option, "_save_marker"):
+                    option._save_marker = marker
             self._cancel_pending_db_save()
             self._db.clear()
             self._db.update(prev_db)
@@ -400,12 +426,16 @@ class HerokuBackupMod(loader.Module):
             self._rollback_files(prev_files)
             raise
 
-        # A subsequent autosave or restart must not overwrite the restored DB
-        # with pending settings from the previous configuration.
-        registry = getattr(self, "allmodules", None)
+        # If anything re-marked a module config while persistence was awaiting,
+        # discard that too before the follow-up restart flushes configs.
         if db_data is not None and registry is not None:
             for mod in registry.modules + registry.libraries:
-                loader.save_module_config(mod, discard=True)
+                config = getattr(mod, "config", None)
+                config_map = getattr(config, "_config", None)
+                if isinstance(config_map, dict) and any(
+                    hasattr(option, "_save_marker") for option in config_map.values()
+                ):
+                    loader.save_module_config(mod, discard=True)
 
     async def _restore_all(self, raw_bytes: bytes) -> None:
         if not raw_bytes:
@@ -417,11 +447,56 @@ class HerokuBackupMod(loader.Module):
             module_files=module_files,
         )
 
-    async def _assert_backup_destination(self):
-        if not await utils.is_private_asset_channel(self._client, self._content_channel_id):
+    @staticmethod
+    def _normalize_channel_id(channel_id) -> int | None:
+        if isinstance(channel_id, bool) or channel_id is None:
+            return None
+        try:
+            cid = int(channel_id)
+        except (TypeError, ValueError):
+            return None
+        if cid == 0:
+            return None
+        text = str(cid)
+        if text.startswith("-100") and len(text) > 4:
+            cid = int(text[4:])
+        elif cid < 0:
+            cid = -cid
+        return cid or None
+
+    def _unsafe_channel_message(self) -> str:
+        try:
+            text = self.strings["backup_unsafe_channel"]
+        except KeyError:
+            text = ""
+        if not text or text.startswith("Unknown strings:"):
+            return (
+                "<tg-emoji emoji-id=5121063440311386962>❌</tg-emoji> "
+                "<b>Backup aborted: the <code>ratko-userbot</code> channel is "
+                "unsafe (it is public, not owned by you, or contains extra "
+                "participants/bots).</b> Remove extra members or old bots from "
+                "<code>ratko-userbot</code> and try again."
+            )
+        return text
+
+    def _get_normalized_channel_id(self, channel_id) -> int | None:
+        normalizer = getattr(self._db, "_normalize_channel_id", None)
+        if callable(normalizer):
+            return normalizer(channel_id)
+        return self._normalize_channel_id(channel_id)
+
+    async def _assert_backup_destination(self) -> int:
+        normalized_id = self._get_normalized_channel_id(
+            getattr(self, "_content_channel_id", None)
+        )
+        if not normalized_id or not await utils.is_private_asset_channel(
+            self._client, PeerChannel(normalized_id)
+        ):
             raise PermissionError(
                 "Refusing to send backup to an unsafe content channel"
             )
+        self._content_channel_id = normalized_id
+        return normalized_id
 
     async def client_ready(self):
         self._content_channel_id = await utils.wait_for_content_channel(self._db)
@@ -590,7 +665,16 @@ class HerokuBackupMod(loader.Module):
                 await self._wait_backoff()
                 return
 
-            await self._assert_backup_destination()
+            try:
+                channel_id = await self._assert_backup_destination()
+            except PermissionError:
+                logger.warning(
+                    "Refusing to send automatic backup: ratko-userbot channel %s is "
+                    "unsafe (remove extra members or old bots from ratko-userbot)",
+                    self._content_channel_id,
+                )
+                await self._wait_backoff()
+                return
 
             db_bytes = orjson.dumps(
                 self._db, option=orjson.OPT_INDENT_2 | orjson.OPT_NON_STR_KEYS
@@ -606,7 +690,7 @@ class HerokuBackupMod(loader.Module):
             archive.name = f"backup-{datetime.datetime.now():%d-%m-%Y-%H-%M}.backup"
 
             await bot.send_document(
-                int(f"-100{self._content_channel_id}"),
+                int(f"-100{channel_id}"),
                 archive,
                 reply_markup=self.inline.generate_markup(
                     [
@@ -635,7 +719,10 @@ class HerokuBackupMod(loader.Module):
         ):
             return
         chat = getattr(getattr(call, "message", None), "chat", None)
-        channel_id = getattr(self, "_content_channel_id", None)
+        raw_channel_id = getattr(self, "_content_channel_id", None) or self._db.get(
+            "heroku.forums", "channel_id", None
+        )
+        channel_id = self._get_normalized_channel_id(raw_channel_id)
         if not channel_id or getattr(chat, "id", None) != int(f"-100{channel_id}"):
             return
 
@@ -718,9 +805,17 @@ class HerokuBackupMod(loader.Module):
             )
             return
 
-        await self._assert_backup_destination()
+        try:
+            channel_id = await self._assert_backup_destination()
+        except PermissionError:
+            logger.warning(
+                "Refusing to send database backup: ratko-userbot channel %s is unsafe",
+                self._content_channel_id,
+            )
+            await utils.answer(message, self._unsafe_channel_message())
+            return
         backup_msg = await self.inline.bot.send_document(
-            int(f"-100{self._content_channel_id}"),
+            int(f"-100{channel_id}"),
             txt,
             caption=self.strings["backup_caption"].format(
                 prefix=utils.escape_html(self.get_prefix())
@@ -731,7 +826,7 @@ class HerokuBackupMod(loader.Module):
         await utils.answer(
             message,
             self.strings["backup_sent"].format(
-                f"https://t.me/c/{self._content_channel_id}/{backup_topic_id}/{self._message_id(backup_msg)}"
+                f"https://t.me/c/{channel_id}/{backup_topic_id}/{self._message_id(backup_msg)}"
             ),
         )
 
@@ -834,9 +929,17 @@ class HerokuBackupMod(loader.Module):
             )
             return
 
-        await self._assert_backup_destination()
+        try:
+            channel_id = await self._assert_backup_destination()
+        except PermissionError:
+            logger.warning(
+                "Refusing to send modules backup: ratko-userbot channel %s is unsafe",
+                self._content_channel_id,
+            )
+            await utils.answer(message, self._unsafe_channel_message())
+            return
         backup_msg = await self.inline.bot.send_document(
-            int(f"-100{self._content_channel_id}"),
+            int(f"-100{channel_id}"),
             archive,
             caption=self.strings["modules_backup"].format(
                 mods_quantity,
@@ -848,7 +951,7 @@ class HerokuBackupMod(loader.Module):
         await utils.answer(
             message,
             self.strings["backup_sent"].format(
-                f"https://t.me/c/{self._content_channel_id}/{backup_topic_id}/{self._message_id(backup_msg)}"
+                f"https://t.me/c/{channel_id}/{backup_topic_id}/{self._message_id(backup_msg)}"
             ),
         )
 
@@ -893,7 +996,15 @@ class HerokuBackupMod(loader.Module):
             )
             return
 
-        await self._assert_backup_destination()
+        try:
+            channel_id = await self._assert_backup_destination()
+        except PermissionError:
+            logger.warning(
+                "Refusing to send full backup: ratko-userbot channel %s is unsafe",
+                self._content_channel_id,
+            )
+            await utils.answer(message, self._unsafe_channel_message())
+            return
 
         db_bytes = orjson.dumps(
             self._db, option=orjson.OPT_INDENT_2 | orjson.OPT_NON_STR_KEYS
@@ -909,7 +1020,7 @@ class HerokuBackupMod(loader.Module):
         archive.name = f"heroku-{datetime.datetime.now():%d-%m-%Y-%H-%M}.backup"
 
         backup_msg = await self.inline.bot.send_document(
-            int(f"-100{self._content_channel_id}"),
+            int(f"-100{channel_id}"),
             archive,
             caption=self.strings["backupall_info"].format(
                 prefix=utils.escape_html(self.get_prefix()),
@@ -930,7 +1041,7 @@ class HerokuBackupMod(loader.Module):
         await utils.answer(
             message,
             self.strings["backupall_sent"].format(
-                f"https://t.me/c/{self._content_channel_id}/{backup_topic_id}/{self._message_id(backup_msg)}"
+                f"https://t.me/c/{channel_id}/{backup_topic_id}/{self._message_id(backup_msg)}"
             ),
         )
 

@@ -167,7 +167,23 @@ class LoaderMod(loader.Module):
             self._autosave_ticks = 0
             self._db.save()
         elif saved_any:
-            self._db.save(_incremental=True)
+            try:
+                self._db.save(_incremental=True)
+            except TypeError as exc:
+                msg = str(exc)
+                if (
+                    "unexpected keyword argument '_incremental'" not in msg
+                    and not (
+                        exc.__traceback__ is not None
+                        and exc.__traceback__.tb_next is None
+                        and (
+                            "_incremental" in msg
+                            or "takes no keyword arguments" in msg
+                        )
+                    )
+                ):
+                    raise
+                self._db.save()
 
     def update_modules_in_db(self):
         if self.allmodules.secure_boot:
@@ -2013,13 +2029,20 @@ class LoaderMod(loader.Module):
     async def _inline__clearmodules(self, call: InlineCall):
         # Multiple accounts share this directory, including bytecode and packs.
         suffix = f"_{self._client.tg_id}.py"
-        with os.scandir(loader.LOADED_MODULES_DIR) as entries:
-            for entry in entries:
-                if not entry.name.endswith(suffix) or entry.name.startswith("_"):
-                    continue
-                if entry.is_file(follow_symlinks=False) or entry.is_symlink():
-                    with contextlib.suppress(FileNotFoundError):
-                        os.remove(entry.path)
+        if os.path.isdir(loader.LOADED_MODULES_DIR):
+            with os.scandir(loader.LOADED_MODULES_DIR) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(suffix) or entry.name.startswith("_"):
+                        continue
+                    try:
+                        if entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                            os.remove(entry.path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        logger.warning(
+                            "Failed to remove module file %s: %s", entry.path, exc
+                        )
 
         self.set("loaded_modules", {})
         await utils.answer(call, self.strings["all_modules_deleted"])

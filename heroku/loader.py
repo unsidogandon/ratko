@@ -381,8 +381,10 @@ def _iter_module_files(
         ]
 
 
-def save_module_config(mod, *, discard=False) -> bool:
+def save_module_config(mod, *, discard: bool = False) -> bool:
     """Transfer pending settings to the DB, or discard stale values after restore."""
+    if not discard and not getattr(mod, "_ratko_ready", True):
+        return False
     config = getattr(mod, "config", None)
     if not isinstance(config, ModuleConfig):
         return False

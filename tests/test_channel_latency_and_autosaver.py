@@ -618,6 +618,60 @@ class ConfigAutosaverThrottleTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(loader_mod._db.last_incremental)
         self.assertEqual(loader_mod._autosave_ticks, 0)
 
+    async def test_autosaver_skips_unready_module_and_saves_ready_module(self):
+        loader_mod = self._make_loader_mod()
+        unready = self._make_module(marked=True)
+        unready._ratko_ready = False
+        unready.config._config["opt"].value = "unconfigured-default"
+
+        ready = self._make_module(marked=True)
+        ready._ratko_ready = True
+        ready.config._config["opt"].value = "saved-value"
+
+        loader_mod.allmodules.modules.extend([unready, ready])
+        await loader_mod._config_autosaver.func(loader_mod)
+
+        # Unready module must not overwrite DB with defaults; its marker is preserved.
+        unready.pointer.assert_not_called()
+        self.assertTrue(hasattr(unready.config._config["opt"], "_save_marker"))
+
+        # Ready module is saved normally.
+        ready.pointer.assert_called_once_with("__config__", {})
+        self.assertFalse(hasattr(ready.config._config["opt"], "_save_marker"))
+        self.assertEqual(loader_mod._db.save_calls, 1)
+
+        # discard=True still clears markers even on unready modules.
+        self.assertFalse(loader.save_module_config(unready, discard=True))
+        self.assertFalse(hasattr(unready.config._config["opt"], "_save_marker"))
+
+    async def test_autosaver_supports_duck_typed_db_without_incremental_kwarg(self):
+        class DuckDB:
+            def __init__(self):
+                self.save_calls = 0
+
+            def save(self):
+                self.save_calls += 1
+                return True
+
+        loader_mod = self._make_loader_mod()
+        loader_mod._db = DuckDB()
+        target = self._make_module(marked=True)
+        loader_mod.allmodules.modules.append(target)
+
+        autosaver = loader_mod._config_autosaver.func
+        await autosaver(loader_mod)
+        self.assertEqual(loader_mod._db.save_calls, 1)
+
+        # A genuine internal TypeError inside save(_incremental=...) must NOT be swallowed.
+        class BrokenDB:
+            def save(self, *, _incremental=False):
+                raise TypeError("internal save bug")
+
+        loader_mod._db = BrokenDB()
+        target.config._config["opt"]._save_marker = True
+        with self.assertRaisesRegex(TypeError, "internal save bug"):
+            await autosaver(loader_mod)
+
 
 if __name__ == "__main__":
     unittest.main()

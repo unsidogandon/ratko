@@ -4,6 +4,7 @@ import asyncio
 import collections
 import contextlib
 import copy
+import enum
 import functools
 import json
 import logging
@@ -167,6 +168,138 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(db.save())
         self.assertEqual(read_sqlite_kv(db._db_file)["module"]["-2"], "second")
         self.assertEqual(read_sqlite_kv(db._db_file)["module"]["01"], "leading zero")
+
+    async def test_numeric_key_collision_persists_unrelated_modules_on_save_and_flush_pending(self):
+        db = self.make_db()
+        db.set("module", "-2", "second")
+        db.set("module", "01", "leading zero")
+        self.assertTrue(db.save())
+
+        # Direct dict mutation introduces a numeric key collision inside "module"
+        db["module"][-2] = "direct edit"
+        db.set("OtherMod", "k", "saved")
+        db.set("Updater", "selfupdatemsg", "1:2")
+
+        self.assertFalse(db.save())
+        self.assertTrue(db._full_sync_needed)
+        saved = read_sqlite_kv(db._db_file)
+        self.assertEqual(saved["module"]["-2"], "second")
+        self.assertEqual(saved["module"]["01"], "leading zero")
+        self.assertEqual(saved["OtherMod"]["k"], "saved")
+        self.assertEqual(saved["Updater"]["selfupdatemsg"], "1:2")
+
+        # Subsequent updates + shutdown _flush_pending() still persist unrelated modules
+        # and non-colliding siblings without overwriting the colliding key.
+        db.set("OtherMod", "k", "saved-before-restart")
+        db.set("Updater", "selfupdatemsg", "3:4")
+        db["module"]["01"] = "updated-sibling"
+        db._flush_pending()
+
+        saved_after_flush = read_sqlite_kv(db._db_file)
+        self.assertEqual(saved_after_flush["module"]["-2"], "second")
+        self.assertEqual(saved_after_flush["module"]["01"], "updated-sibling")
+        self.assertEqual(saved_after_flush["OtherMod"]["k"], "saved-before-restart")
+        self.assertEqual(saved_after_flush["Updater"]["selfupdatemsg"], "3:4")
+
+        # Once the collision is cleared, normal full sync succeeds again.
+        del db["module"][-2]
+        self.assertTrue(db.save())
+        self.assertFalse(db._full_sync_needed)
+
+    async def test_owner_collision_preserves_saved_owner_and_persists_other_modules(self):
+        db = self.make_db()
+        db.set(1, "k", "first")
+        self.assertTrue(db.save())
+
+        db["1"] = {"k": "hijacked", "extra": 99}
+        db.set("OtherMod", "ok", True)
+        self.assertFalse(db.save())
+        self.assertTrue(db._full_sync_needed)
+
+        saved = read_sqlite_kv(db._db_file)
+        self.assertEqual(saved["1"], {"k": "first"})
+        self.assertEqual(saved["OtherMod"], {"ok": True})
+
+    def test_check_numeric_key_handles_int_subclasses_and_ignores_bool(self):
+        class CustomInt(int):
+            pass
+
+        with self.assertRaises(ValueError):
+            self.db_cls._check_numeric_key({"5": "v"}, CustomInt(5))
+        with self.assertRaises(ValueError):
+            self.db_cls._check_numeric_key({CustomInt(5): "v"}, "5")
+        # Bool keys in a mapping must not falsely reject string "0"/"1",
+        # and bool keys themselves are excluded from numeric collision checks.
+        self.db_cls._check_numeric_key({True: "v", False: "v"}, "1")
+        self.db_cls._check_numeric_key({True: "v", False: "v"}, "0")
+        self.db_cls._check_numeric_key({"1": "v", "0": "v"}, True)
+        self.db_cls._check_numeric_key({"1": "v", "0": "v"}, False)
+
+    async def test_force_save_is_strictly_all_or_nothing_on_numeric_collision(self):
+        db = self.make_db()
+        db.set("Keep", "v", "old")
+        db.set("Broken", "-2", "saved")
+        self.assertTrue(db.save())
+        prev_saved_cells = dict(db._saved_cells)
+        prev_saved_owners = set(db._saved_owners)
+
+        db["Broken"][-2] = "collision"
+        db["Keep"]["v"] = "new"
+        self.assertFalse(db.save(force=True))
+
+        # force=True must not commit any partial write to SQLite
+        self.assertEqual(
+            read_sqlite_kv(db._db_file),
+            {"Keep": {"v": "old"}, "Broken": {"-2": "saved"}},
+        )
+        self.assertEqual(db._saved_cells, prev_saved_cells)
+        self.assertEqual(db._saved_owners, prev_saved_owners)
+
+    async def test_int_enum_and_custom_str_subclass_canonical_keys_and_collisions(self):
+        class E(enum.IntEnum):
+            FIVE = 5
+
+        class CustomStr(str):
+            def __str__(self):
+                return "WRONG_STR"
+
+        # IntEnum collision in both orders (including on Python 3.10 where str(E.FIVE) == "E.FIVE")
+        db1 = self.make_db(tg_id=201)
+        db1.set("m", "5", "a")
+        with self.assertRaises(ValueError):
+            db1.set("m", E.FIVE, "b")
+
+        db2 = self.make_db(tg_id=202)
+        db2.set("m", E.FIVE, "b")
+        with self.assertRaises(ValueError):
+            db2.set("m", "5", "a")
+        with self.assertRaises(ValueError):
+            db2.set("m", CustomStr("5"), "c")
+        self.assertTrue(db2.save())
+        self.assertEqual(read_sqlite_kv(db2._db_file), {"m": {"5": "b"}})
+
+        # Custom str subclass overriding __str__ stores str.__str__(k) and collides with int/IntEnum
+        db3 = self.make_db(tg_id=203)
+        db3.set("m", CustomStr("real_key"), "val")
+        db3.set("m", CustomStr("5"), "five_str")
+        with self.assertRaises(ValueError):
+            db3.set("m", 5, "five_int")
+        with self.assertRaises(ValueError):
+            db3.set("m", E.FIVE, "five_enum")
+        self.assertTrue(db3.save())
+        self.assertEqual(
+            read_sqlite_kv(db3._db_file),
+            {"m": {"real_key": "val", "5": "five_str"}},
+        )
+
+        # Direct dict IntEnum collision still detected during serialization & skipped on partial save
+        db2["m"]["5"] = "direct-str-collision"
+        db2.set("Other", "ok", 1)
+        self.assertFalse(db2.save())
+        self.assertEqual(
+            read_sqlite_kv(db2._db_file),
+            {"m": {"5": "b"}, "Other": {"ok": 1}},
+        )
 
     async def test_corrupt_local_db_backs_up_with_sidecars_and_0600_and_blocks_writes(self):
         db = self.make_db()

@@ -1429,32 +1429,91 @@ class Database(dict):
 
         return True
 
+    @staticmethod
+    def _normalize_db_key_str(key: typing.Any) -> str:
+        if type(key) is str:
+            return key
+        if isinstance(key, str):
+            return str.__str__(key)
+        if isinstance(key, int) and not isinstance(key, bool):
+            return str(int(key))
+        raise TypeError(f"Unsupported database key type: {type(key).__name__}")
+
     def _serialize_db_cells(
         self,
     ) -> tuple[dict[tuple[str, str], bytes], set[str]]:
         cells: dict[tuple[str, str], bytes] = {}
         owners: set[str] = set()
         for owner, section in self.items():
-            if not isinstance(owner, (str, int)) or isinstance(owner, bool):
-                raise TypeError(f"Unsupported owner key type: {type(owner).__name__}")
+            owner_str = self._normalize_db_key_str(owner)
             if not isinstance(section, dict):
                 raise TypeError(
                     f"Unsupported section value type for {owner!r}: {type(section).__name__}"
                 )
-            owner_str = owner if type(owner) is str else str(owner)
             if owner_str in owners:
                 raise sqlite3.IntegrityError("Ambiguous numeric database owner")
             owners.add(owner_str)
             for key, value in section.items():
-                if not isinstance(key, (str, int)) or isinstance(key, bool):
-                    raise TypeError(f"Unsupported subkey type: {type(key).__name__}")
-                key_str = key if type(key) is str else str(key)
+                key_str = self._normalize_db_key_str(key)
                 if (owner_str, key_str) in cells:
                     raise sqlite3.IntegrityError("Ambiguous numeric database key")
                 cells[(owner_str, key_str)] = orjson.dumps(
                     value, option=orjson.OPT_NON_STR_KEYS
                 )
         return cells, owners
+
+    def _serialize_db_cells_skipping_collisions(
+        self,
+    ) -> tuple[
+        dict[tuple[str, str], bytes],
+        set[str],
+        set[str],
+        set[tuple[str, str]],
+    ]:
+        """Serialize all non-colliding owners/keys, preserving saved rows for collisions."""
+        owner_groups: dict[str, list[dict]] = {}
+        for owner, section in self.items():
+            owner_str = self._normalize_db_key_str(owner)
+            if not isinstance(section, dict):
+                raise TypeError(
+                    f"Unsupported section value type for {owner!r}: {type(section).__name__}"
+                )
+            owner_groups.setdefault(owner_str, []).append(section)
+
+        cells: dict[tuple[str, str], bytes] = {}
+        owners: set[str] = set()
+        colliding_owners: set[str] = set()
+        colliding_cells: set[tuple[str, str]] = set()
+
+        for owner_str, sections in owner_groups.items():
+            if len(sections) > 1:
+                colliding_owners.add(owner_str)
+                if owner_str in self._saved_owners:
+                    owners.add(owner_str)
+                for saved_key, saved_blob in self._saved_cells.items():
+                    if saved_key[0] == owner_str:
+                        cells[saved_key] = saved_blob
+                continue
+
+            owners.add(owner_str)
+            section = sections[0]
+            seen_keys: dict[str, list[typing.Any]] = {}
+            for key, value in section.items():
+                key_str = self._normalize_db_key_str(key)
+                seen_keys.setdefault(key_str, []).append(value)
+
+            for key_str, values in seen_keys.items():
+                cell_key = (owner_str, key_str)
+                if len(values) > 1:
+                    colliding_cells.add(cell_key)
+                    if cell_key in self._saved_cells:
+                        cells[cell_key] = self._saved_cells[cell_key]
+                    continue
+                cells[cell_key] = orjson.dumps(
+                    values[0], option=orjson.OPT_NON_STR_KEYS
+                )
+
+        return cells, owners, colliding_owners, colliding_cells
 
     def _replace_sqlite_atomically(
         self,
@@ -1492,11 +1551,39 @@ class Database(dict):
         atomic_replace: bool = False,
     ) -> bool:
         with self._get_sqlite_lock():
+            had_collisions = False
+            colliding_owners: set[str] = set()
+            colliding_cells: set[tuple[str, str]] = set()
             try:
                 current_cells, current_owners = self._serialize_db_cells()
             except sqlite3.IntegrityError:
-                logger.exception("Refusing to overwrite colliding database keys")
-                return False
+                if force or atomic_replace or self._replace_corrupt_on_save:
+                    logger.exception("Refusing to overwrite colliding database keys")
+                    return False
+                had_collisions = True
+                logger.exception(
+                    "Refusing to overwrite colliding database keys; "
+                    "saving remaining non-colliding sections"
+                )
+                try:
+                    (
+                        current_cells,
+                        current_owners,
+                        colliding_owners,
+                        colliding_cells,
+                    ) = self._serialize_db_cells_skipping_collisions()
+                except (TypeError, ValueError):
+                    if not self.process_db_autofix(self):
+                        self._restore_revision()
+                    try:
+                        (
+                            current_cells,
+                            current_owners,
+                            colliding_owners,
+                            colliding_cells,
+                        ) = self._serialize_db_cells_skipping_collisions()
+                    except (TypeError, ValueError):
+                        self._restore_revision()
             except (TypeError, ValueError):
                 if not self.process_db_autofix(self):
                     self._restore_revision()
@@ -1504,10 +1591,46 @@ class Database(dict):
                 try:
                     current_cells, current_owners = self._serialize_db_cells()
                 except sqlite3.IntegrityError:
-                    logger.exception("Refusing to overwrite colliding database keys")
-                    return False
+                    if force or atomic_replace or self._replace_corrupt_on_save:
+                        logger.exception("Refusing to overwrite colliding database keys")
+                        return False
+                    had_collisions = True
+                    logger.exception(
+                        "Refusing to overwrite colliding database keys; "
+                        "saving remaining non-colliding sections"
+                    )
+                    try:
+                        (
+                            current_cells,
+                            current_owners,
+                            colliding_owners,
+                            colliding_cells,
+                        ) = self._serialize_db_cells_skipping_collisions()
+                    except (TypeError, ValueError):
+                        self._restore_revision()
                 except (TypeError, ValueError):
                     self._restore_revision()
+
+            def _finish_save() -> bool:
+                self._saved_cells = current_cells
+                self._saved_owners = current_owners
+                if had_collisions:
+                    self._dirty_keys.intersection_update(
+                        {
+                            cell_key
+                            for cell_key in self._dirty_keys
+                            if cell_key[0] in colliding_owners
+                            or cell_key in colliding_cells
+                        }
+                    )
+                    self._full_sync_needed = True
+                else:
+                    self._dirty_keys.clear()
+                    self._full_sync_needed = False
+                self._last_saved_data = True
+                self._cancel_save_handle()
+                self._save_scheduled = False
+                return not had_collisions
 
             if atomic_replace or self._replace_corrupt_on_save:
                 try:
@@ -1518,14 +1641,7 @@ class Database(dict):
                     logger.exception("Database save failed!")
                     return False
                 self._replace_corrupt_on_save = False
-                self._saved_cells = current_cells
-                self._saved_owners = current_owners
-                self._dirty_keys.clear()
-                self._full_sync_needed = False
-                self._last_saved_data = True
-                self._cancel_save_handle()
-                self._save_scheduled = False
-                return True
+                return _finish_save()
 
             if force:
                 to_upsert = [
@@ -1560,12 +1676,7 @@ class Database(dict):
                     and not owners_to_add
                     and not owners_to_delete
                 ):
-                    self._dirty_keys.clear()
-                    self._full_sync_needed = False
-                    self._last_saved_data = True
-                    self._cancel_save_handle()
-                    self._save_scheduled = False
-                    return True
+                    return _finish_save()
 
             conn = None
             try:
@@ -1606,14 +1717,7 @@ class Database(dict):
                 logger.exception("Database save failed!")
                 return False
 
-            self._saved_cells = current_cells
-            self._saved_owners = current_owners
-            self._dirty_keys.clear()
-            self._full_sync_needed = False
-            self._last_saved_data = True
-            self._cancel_save_handle()
-            self._save_scheduled = False
-            return True
+            return _finish_save()
 
     def save(self, *, force: bool = False, _incremental: bool = False) -> bool:
         """Save changed database content, including direct edits to nested values."""
@@ -2001,14 +2105,22 @@ class Database(dict):
     def _check_numeric_key(mapping, key):
         # JSON and SQLite store both integer keys and their decimal strings
         # as text. Do not let a second spelling silently replace a live key.
-        if type(key) is int:
-            conflict = str(key) in mapping
-        elif type(key) is str and key and key[0] in "-0123456789":
+        if isinstance(key, int) and not isinstance(key, bool):
+            conflict = str(int(key)) in mapping
+        elif isinstance(key, str):
+            key_str = key if type(key) is str else str.__str__(key)
+            if not key_str or key_str[0] not in "-0123456789":
+                return
             try:
-                number = int(key)
+                number = int(key_str)
             except ValueError:
                 return
-            conflict = str(number) == key and number in mapping
+            conflict = str(number) == key_str and number in mapping
+            if conflict:
+                conflict = any(
+                    k == number and isinstance(k, int) and not isinstance(k, bool)
+                    for k in mapping
+                )
         else:
             return
         if conflict:

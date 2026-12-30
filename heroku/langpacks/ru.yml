@@ -248,6 +248,7 @@ heroku_backup:
   reply_to_file: "<tg-emoji emoji-id=5210952531676504517>🚫</tg-emoji> <b>Ответьте этой командой на файл бэкапа</b>"
   restore_failed: "<tg-emoji emoji-id=5121063440311386962>❌</tg-emoji> <b>Не удалось восстановить бэкап: файл повреждён или имеет неподходящий формат.</b> Для <code>{prefix}restoreall</code> нужен файл .backup, для <code>{prefix}restoremods</code> нужен .zip или .json, для <code>{prefix}restoredb</code> нужен .json."
   backup_topic_missing: "<tg-emoji emoji-id=5121063440311386962>❌</tg-emoji> <b>Не найден топик «Backups» в канале ratko-userbot. Бэкап не создан.</b> Перезапустите юзербота (<code>{prefix}restart</code>), чтобы топик создался заново."
+  backup_unsafe_channel: "<tg-emoji emoji-id=5121063440311386962>❌</tg-emoji> <b>Бэкап отменён: канал <code>ratko-userbot</code> небезопасен (он публичный, создан не вами или содержит лишних участников/ботов).</b> Удалите лишних участников или старых ботов из <code>ratko-userbot</code> и повторите попытку."
   db_restored: "<tg-emoji emoji-id=5774134533590880843>🔄</tg-emoji> <b>База данных обновлена, перезапуск...</b>"
   modules_backup: "<tg-emoji emoji-id=5431736674147114227>🗂</tg-emoji> <b>Бэкап модулей ({})</b>\n\n<b>Вы можете восстановить его используя:</b>\n<pre><code class=\"language-heroku\">{}restoremods</code></pre>"
   mods_restored: "<tg-emoji emoji-id=5774134533590880843>🔄</tg-emoji> <b>Модули восстановлены, перезапуск</b>"

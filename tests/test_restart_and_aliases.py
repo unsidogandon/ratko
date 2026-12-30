@@ -287,6 +287,51 @@ class RestartMessageOrderingTest(unittest.IsolatedAsyncioTestCase):
         restart.assert_called_once()
         self.assertEqual(saved, [{"value": "account-0"}, {"value": "account-1"}])
 
+    async def test_restart_skips_unready_modules_while_saving_ready_modules(self):
+        db = FakeDB()
+        registry = make_modules_registry(db)
+        updater = make_updater_mod(registry, db)
+        updater.strings["restarting_caption"] = "{}"
+        updater.process_restart_message = AsyncMock()
+        updater._client.heroku_me = SimpleNamespace(premium=False)
+
+        client = SimpleNamespace(loader=make_modules_registry(), disconnect=AsyncMock())
+        updater.allclients = [client]
+
+        unready_store = {}
+        unready_mod = SimpleNamespace(
+            _ratko_ready=False,
+            config=core_loader.ModuleConfig(core_loader.ConfigValue("value", "default")),
+            pointer=Mock(return_value=unready_store),
+        )
+        unready_mod.config["value"] = "unready-default"
+
+        ready_store = {}
+        ready_mod = SimpleNamespace(
+            _ratko_ready=True,
+            config=core_loader.ModuleConfig(core_loader.ConfigValue("value", "initial")),
+            pointer=Mock(return_value=ready_store),
+        )
+        ready_mod.config["value"] = "ready-updated"
+
+        client.loader.modules.extend([unready_mod, ready_mod])
+        msg = SimpleNamespace(client=client)
+        with patch.object(updater_module, "restart") as restart, patch.object(
+            updater_module.utils, "answer", new_callable=AsyncMock
+        ), patch.object(
+            updater_module.logging,
+            "getLogger",
+            return_value=SimpleNamespace(handlers=[Mock()]),
+        ):
+            await updater.restart_common(msg)
+
+        restart.assert_called_once()
+        unready_mod.pointer.assert_not_called()
+        self.assertEqual(unready_store, {})
+        self.assertTrue(hasattr(unready_mod.config._config["value"], "_save_marker"))
+        self.assertEqual(ready_store, {"value": "ready-updated"})
+        self.assertFalse(hasattr(ready_mod.config._config["value"], "_save_marker"))
+
     async def _run_boot_restart_race(self, *, msg_ref, is_inline):
         db = FakeDB()
         allmodules = make_modules_registry(db)

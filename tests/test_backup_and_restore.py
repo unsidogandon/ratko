@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import orjson
+from herokutl.tl.types import PeerChannel
 
 from test_database_durability import FakeRedis, make_database_factory, read_sqlite_kv
 from test_runtime_performance import load_definition
@@ -92,8 +93,19 @@ def _make_backup_harness(
     class StopLoop(Exception):
         pass
 
+    module_config_cls = type("ModuleConfig", (), {})
+    library_cls = type("Library", (), {})
+    save_module_config = load_definition(
+        "heroku/loader.py",
+        "save_module_config",
+        {"ModuleConfig": module_config_cls, "Library": library_cls},
+    )
+
     loader_ns = SimpleNamespace(
         Module=_DummyModuleBase,
+        ModuleConfig=module_config_cls,
+        Library=library_cls,
+        save_module_config=save_module_config,
         StopLoop=StopLoop,
         LOADED_MODULES_DIR=str(loaded_mods_dir),
         LOADED_MODULES_PATH=loaded_mods_dir,
@@ -144,6 +156,7 @@ def _make_backup_harness(
         "Path": Path,
         "PurePosixPath": PurePosixPath,
         "Message": object,
+        "PeerChannel": PeerChannel,
         "BotInlineCall": object,
         "loader": loader_ns,
         "main": SimpleNamespace(_atomic_write_text=atomic_write_text),
@@ -274,10 +287,282 @@ class RestoreValidationAndRollbackTest(unittest.IsolatedAsyncioTestCase):
         h.mod.inline.bot.send_document.assert_not_awaited()
         h.utils.get_topic_id.return_value = 77
         h.utils.is_private_asset_channel.return_value = False
-        with self.assertRaises(PermissionError):
-            await h.mod.backupmods(msg)
-        h.utils.is_private_asset_channel.assert_awaited_once_with(h.client, 999000)
+        h.answers.clear()
+        await h.mod.backupmods(msg)
+        h.utils.is_private_asset_channel.assert_awaited_once_with(
+            h.client, PeerChannel(999000)
+        )
+        peer_arg = h.utils.is_private_asset_channel.await_args.args[1]
+        self.assertIsInstance(peer_arg, PeerChannel)
+        self.assertEqual(len(h.answers), 1)
+        self.assertIn("ratko-userbot", h.answers[0][1])
+        h.utils.answer_file.assert_not_awaited()
         h.mod.inline.bot.send_document.assert_not_awaited()
+
+    async def test_assert_backup_destination_uses_peer_channel_and_handlers_catch_permission_error(self):
+        h = _make_backup_harness(self.tmpdir)
+
+        # Direct _assert_backup_destination normalizes channel IDs and passes PeerChannel
+        for raw_id in (999000, -100999000, "-100999000"):
+            h.utils.is_private_asset_channel.reset_mock()
+            h.utils.is_private_asset_channel.return_value = True
+            h.mod._content_channel_id = raw_id
+            await h.mod._assert_backup_destination()
+            h.utils.is_private_asset_channel.assert_awaited_once_with(
+                h.client, PeerChannel(999000)
+            )
+            self.assertIsInstance(
+                h.utils.is_private_asset_channel.await_args.args[1], PeerChannel
+            )
+
+        h.mod._content_channel_id = 999000
+        h.utils.is_private_asset_channel.return_value = False
+        with self.assertRaises(PermissionError):
+            await h.mod._assert_backup_destination()
+
+        # Interactive entrypoints catch PermissionError and show an actionable message
+        msg = SimpleNamespace(peer_id=1001)
+        for name, coro_fn in (
+            ("backupdb", lambda: h.mod.backupdb(msg)),
+            ("backupmods", lambda: h.mod.backupmods(msg)),
+            ("backupall", lambda: h.mod.backupall(msg)),
+            ("convert", lambda: h.mod.convert(msg, "y", "{}")),
+        ):
+            with self.subTest(entrypoint=name):
+                h.answers.clear()
+                h.utils.is_private_asset_channel.reset_mock()
+                h.mod.inline.bot.send_document.reset_mock()
+                await coro_fn()
+                h.utils.is_private_asset_channel.assert_awaited_once_with(
+                    h.client, PeerChannel(999000)
+                )
+                h.mod.inline.bot.send_document.assert_not_awaited()
+                self.assertTrue(
+                    any(
+                        "ratko-userbot" in text and "participants/bots" in text
+                        for _, text, _ in h.answers
+                    ),
+                    f"Expected actionable unsafe-channel message for {name}, got {h.answers!r}",
+                )
+
+        # Background handler logs a warning and backs off cleanly without crashing
+        h.logger.warning.reset_mock()
+        h.logger.exception.reset_mock()
+        h.mod.set("period", 3600)
+        h.mod.set("last_backup", 1)
+        h.mod._wait_backoff = AsyncMock()
+        await h.mod.handler()
+        h.logger.warning.assert_called_once()
+        h.logger.exception.assert_not_called()
+        h.mod._wait_backoff.assert_awaited_once()
+        h.mod.inline.bot.send_document.assert_not_awaited()
+        self.assertEqual(h.mod.get("last_backup"), 1)
+
+    async def test_read_modules_rejects_leading_underscore_filenames(self):
+        h = _make_backup_harness(self.tmpdir, tg_id=123)
+        for entry in ("_hidden_123.py", "sub/_hidden_123.py"):
+            with self.subTest(entry=entry):
+                archive = _make_zip_bytes([("db_mods.json", b"{}"), (entry, b"x = 1\n")])
+                with self.assertRaisesRegex(ValueError, "Unsafe module filename"):
+                    h.mod._read_modules(archive)
+                h.answers.clear()
+                await h.mod.restoremods(_make_reply_message(archive))
+                self.assertTrue(
+                    any("restore_failed" in text for _, text, _ in h.answers)
+                )
+                self.assertEqual(list(h.loaded_mods_dir.iterdir()), [])
+                h.mod.invoke.assert_not_awaited()
+
+    async def test_apply_restore_discards_save_markers_before_persist_and_restores_on_failure(self):
+        h = _make_backup_harness(self.tmpdir)
+        loader_ns = h.ns["loader"]
+
+        def make_marked_component(*, is_library=False):
+            comp = loader_ns.Library() if is_library else SimpleNamespace()
+            comp.config = loader_ns.ModuleConfig()
+            comp.config._config = {
+                "opt": SimpleNamespace(value="stale", _save_marker=True)
+            }
+            comp.pointer = Mock(return_value={})
+            comp._lib_pointer = Mock(return_value={})
+            return comp
+
+        mod_comp = make_marked_component(is_library=False)
+        lib_comp = make_marked_component(is_library=True)
+        h.mod.allmodules = SimpleNamespace(modules=[mod_comp], libraries=[lib_comp])
+
+        # 1. During async _persist_db(), markers must ALREADY be discarded
+        # (closing the Redis _config_autosaver race window).
+        observed_markers_during_persist = []
+
+        async def persist_ok():
+            observed_markers_during_persist.append(
+                (
+                    hasattr(mod_comp.config._config["opt"], "_save_marker"),
+                    hasattr(lib_comp.config._config["opt"], "_save_marker"),
+                )
+            )
+            return True
+
+        h.mod._persist_db = persist_ok
+        await h.mod._apply_restore(db_data={"heroku.main": {"v": "restored"}})
+        self.assertEqual(observed_markers_during_persist, [(False, False)])
+        self.assertFalse(hasattr(mod_comp.config._config["opt"], "_save_marker"))
+        self.assertFalse(hasattr(lib_comp.config._config["opt"], "_save_marker"))
+
+        # 2. If _persist_db() returns False or raises, markers MUST be restored on rollback.
+        for label, failing_persist in (
+            ("returns_false", AsyncMock(return_value=False)),
+            ("raises_error", AsyncMock(side_effect=RuntimeError("redis down"))),
+        ):
+            with self.subTest(case=label):
+                mod_comp.config._config["opt"]._save_marker = True
+                lib_comp.config._config["opt"]._save_marker = True
+                h.mod._persist_db = failing_persist
+                with self.assertRaises(RuntimeError):
+                    await h.mod._apply_restore(db_data={"heroku.main": {"v": "new"}})
+                self.assertTrue(hasattr(mod_comp.config._config["opt"], "_save_marker"))
+                self.assertTrue(hasattr(lib_comp.config._config["opt"], "_save_marker"))
+                self.assertEqual(dict(h.db), {"heroku.main": {"v": "restored"}})
+
+    async def test_restoremods_rolls_back_atomically_when_unrelated_db_section_has_numeric_collision(self):
+        h = _make_backup_harness(self.tmpdir)
+        initial_db = {
+            "LoaderMod": {"loaded_modules": {"OldMod": "https://old.example/o.py"}},
+            "BrokenMod": {"-2": "saved"},
+        }
+        h.db.update(copy.deepcopy(initial_db))
+        self.assertTrue(h.db.save())
+        prev_saved_cells = dict(h.db._saved_cells)
+        prev_saved_owners = set(h.db._saved_owners)
+
+        old_py = h.loaded_mods_dir / "OldMod_123.py"
+        old_py.write_bytes(b"# old mod\n")
+
+        # Unrelated section gets a direct dict numeric key collision
+        h.db["BrokenMod"][-2] = "collision"
+
+        mods_zip = _make_zip_bytes(
+            [
+                ("db_mods.json", b'{"NewMod": "https://new.example/n.py"}'),
+                ("OldMod_123.py", b"# modified old mod\n"),
+                ("NewMod_123.py", b"# brand new mod\n"),
+            ]
+        )
+
+        await h.mod.restoremods(_make_reply_message(mods_zip))
+
+        self.assertTrue(any("restore_failed" in text for _, text, _ in h.answers))
+        h.mod.invoke.assert_not_awaited()
+
+        # In-memory DB, cached SQLite metadata, and disk files all rolled back cleanly
+        self.assertEqual(
+            h.db.get("LoaderMod", "loaded_modules"),
+            {"OldMod": "https://old.example/o.py"},
+        )
+        self.assertEqual(h.db._saved_cells, prev_saved_cells)
+        self.assertEqual(h.db._saved_owners, prev_saved_owners)
+        self.assertEqual(old_py.read_bytes(), b"# old mod\n")
+        self.assertFalse((h.loaded_mods_dir / "NewMod_123.py").exists())
+
+        # SQLite on disk must have NO partial write of NewMod
+        self.assertEqual(read_sqlite_kv(h.db._db_file), initial_db)
+        h.db.close()
+
+        # Fresh Database reload from SQLite stays 100% synced with rolled-back state
+        db_cls, _, _ = make_database_factory()
+        reloaded = db_cls(SimpleNamespace(tg_id=123))
+        reloaded._db_file = h.db._db_file
+        try:
+            reloaded.read()
+            self.assertFalse(reloaded._writes_blocked)
+            self.assertEqual(
+                reloaded.get("LoaderMod", "loaded_modules"),
+                {"OldMod": "https://old.example/o.py"},
+            )
+            self.assertEqual(dict(reloaded), initial_db)
+        finally:
+            reloaded.close()
+
+    async def test_prefixed_content_channel_id_normalizes_for_backups_links_and_restore(self):
+        for raw_id in (-100999000, "-100999000"):
+            with self.subTest(raw_id=raw_id):
+                subdir = self.tmpdir / f"chan-{type(raw_id).__name__}"
+                subdir.mkdir()
+                h = _make_backup_harness(subdir)
+                h.utils.wait_for_content_channel.return_value = raw_id
+                msg = SimpleNamespace(peer_id=1001)
+
+                for name, coro_fn in (
+                    ("backupdb", lambda: h.mod.backupdb(msg)),
+                    ("backupmods", lambda: h.mod.backupmods(msg)),
+                    ("backupall", lambda: h.mod.backupall(msg)),
+                    ("convert", lambda: h.mod.convert(msg, "y", "{}")),
+                ):
+                    with self.subTest(entrypoint=name):
+                        h.mod._content_channel_id = raw_id
+                        h.answers.clear()
+                        h.mod.inline.bot.send_document.reset_mock()
+                        h.utils.is_private_asset_channel.reset_mock()
+
+                        await coro_fn()
+
+                        h.utils.is_private_asset_channel.assert_awaited_once_with(
+                            h.client, PeerChannel(999000)
+                        )
+                        h.mod.inline.bot.send_document.assert_awaited_once()
+                        sent_chat_id = h.mod.inline.bot.send_document.await_args.args[0]
+                        self.assertEqual(sent_chat_id, -100999000)
+                        self.assertEqual(h.mod._content_channel_id, 999000)
+                        self.assertTrue(
+                            any(
+                                "https://t.me/c/999000/77/555" in text
+                                for _, text, _ in h.answers
+                            ),
+                            f"Expected normalized t.me/c link for {name}, got {h.answers!r}",
+                        )
+
+                # Background handler also normalizes DB channel_id before sending
+                h.mod._content_channel_id = None
+                h.db.set("heroku.forums", "channel_id", raw_id)
+                h.mod.set("period", 3600)
+                h.mod.set("last_backup", 1)
+                h.mod.inline.bot.send_document.reset_mock()
+                await h.mod.handler()
+                h.mod.inline.bot.send_document.assert_awaited_once()
+                self.assertEqual(
+                    h.mod.inline.bot.send_document.await_args.args[0], -100999000
+                )
+                self.assertEqual(h.mod._content_channel_id, 999000)
+
+                # restore() callback matches -100999000 even when _content_channel_id is prefixed
+                h.mod._content_channel_id = raw_id
+                h.answers.clear()
+                confirm_call, _, _ = _make_restore_callback(b"", chat_id=-100999000)
+                confirm_call.data = "heroku/backupall/restore/confirm"
+                await h.mod.restore(confirm_call)
+                self.assertEqual(len(h.answers), 1)
+                self.assertIn("Are you sure", h.answers[0][1])
+
+                # Also works when _content_channel_id is unset and DB holds the prefixed ID
+                h.mod._content_channel_id = None
+                h.db.set("heroku.forums", "channel_id", raw_id)
+                backup_bytes = _make_zip_bytes(
+                    [
+                        ("db.json", orjson.dumps({"heroku.main": {"ok": True}})),
+                        ("mods.zip", _make_zip_bytes([("db_mods.json", b"{}")])),
+                    ]
+                )
+                restore_call, msg_obj, answered = _make_restore_callback(
+                    backup_bytes, chat_id=-100999000
+                )
+                h.client.get_messages = AsyncMock(return_value=[msg_obj])
+                h.mod.invoke.reset_mock()
+                await h.mod.restore(restore_call)
+                self.assertEqual(len(answered), 1)
+                self.assertEqual(answered[0][0], "all_restored_bot")
+                h.mod.invoke.assert_awaited_once_with("restart", "-f", peer=-100999000)
+                h.db.close()
 
     async def test_rejects_foreign_account_before_restore(self):
         h = _make_backup_harness(self.tmpdir, tg_id=123)
