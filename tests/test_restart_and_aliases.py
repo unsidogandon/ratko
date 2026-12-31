@@ -169,11 +169,11 @@ def make_updater_mod(
     }
     mod.strings = {
         "name": "Updater",
-        "success": "SUCCESS:{0}:{1}",
-        "full_success": "FULL_SUCCESS:{0}:{1}",
-        "full_fail": "FULL_FAIL:{0}:{1}:{2}",
-        "secure_boot_complete": "SECURE_OK:{0}:{1}",
-        "secure_boot_fail": "SECURE_FAIL:{0}:{1}:{2}",
+        "success": "SUCCESS:{0}",
+        "full_success": "FULL_SUCCESS:{0}",
+        "full_fail": "FULL_FAIL:{0}:{1}",
+        "secure_boot_complete": "SECURE_OK:{0}",
+        "secure_boot_fail": "SECURE_FAIL:{0}:{1}",
     }
     mod._store = {
         "selfupdatemsg": msg_ref,
@@ -579,6 +579,154 @@ class RestartMessageOrderingTest(unittest.IsolatedAsyncioTestCase):
                         f"Unclosed <b> tag in {path.name}: {line}",
                     )
         self.assertGreaterEqual(checked, 10)
+
+    def test_ascii_face_removed_from_utils(self):
+        import heroku.utils
+        import heroku.utils.entity
+
+        self.assertFalse(hasattr(heroku.utils, "ascii_face"))
+        self.assertFalse(hasattr(heroku.utils.entity, "ascii_face"))
+
+    def test_langpacks_format_without_ascii_face(self):
+        import string
+
+        from heroku.translations import BaseTranslator
+
+        langpacks_dir = Path(core_loader.__file__).resolve().parent / "langpacks"
+        pack_paths = sorted(langpacks_dir.glob("*.yml"))
+        self.assertEqual(len(pack_paths), 11)
+
+        expected_specs = [
+            ("updater", "success", ("7",)),
+            ("updater", "full_success", ("12",)),
+            ("updater", "full_fail", ("12", "3")),
+            ("updater", "secure_boot_complete", ("5",)),
+            ("updater", "secure_boot_fail", ("5", "2")),
+            (
+                "loader",
+                "loaded",
+                (
+                    "SampleMod",
+                    " v1.0",
+                    "DOC",
+                    "HELP",
+                    "PLACEHOLDERS",
+                    "DEV",
+                    "DEPS",
+                    "LINK",
+                    "BLOB",
+                    "SUB",
+                ),
+            ),
+        ]
+
+        formatter = string.Formatter()
+        formatted_packs = 0
+        for path in pack_paths:
+            parsed = BaseTranslator._parse_pack(
+                path.read_text(encoding="utf-8"),
+                path.suffix,
+            )
+            for section, key, args in expected_specs:
+                template = parsed[section][key]
+                rendered = template.format(*args)
+                self.assertNotIn(
+                    " </b>",
+                    template,
+                    f"Trailing space before </b> in {path.name} {section}.{key}: {template!r}",
+                )
+                if path.name != "unsido.yml":
+                    placeholders = [
+                        field
+                        for _, field, _, _ in formatter.parse(template)
+                        if field is not None
+                    ]
+                    self.assertEqual(
+                        len(placeholders),
+                        len(args),
+                        f"Placeholder count mismatch in {path.name} {section}.{key}: {template!r}",
+                    )
+                    for arg in args:
+                        self.assertIn(arg, rendered)
+            if path.name != "unsido.yml":
+                formatted_packs += 1
+        self.assertEqual(formatted_packs, 10)
+
+    def test_langpacks_no_update_emoji_and_html_parsing(self):
+        from herokutl.extensions import html as tl_html
+        from herokutl.tl.types import MessageEntityCustomEmoji
+
+        from heroku.inline import utils as inline_utils
+        from heroku.translations import BaseTranslator
+        from heroku.utils import grep as grep_utils
+        from heroku.utils import messages as msg_utils
+        from heroku.utils import rich as rich_utils
+
+        expected_emoji_id = 5258200195589504369
+        expected_tag = f"<tg-emoji emoji-id={expected_emoji_id}>🔄</tg-emoji>"
+        quoted_tag = f'<tg-emoji emoji-id="{expected_emoji_id}">🔄</tg-emoji>'
+
+        langpacks_dir = Path(core_loader.__file__).resolve().parent / "langpacks"
+        checked = 0
+        for path in sorted(langpacks_dir.glob("*.yml")):
+            parsed = BaseTranslator._parse_pack(
+                path.read_text(encoding="utf-8"),
+                path.suffix,
+            )
+            no_update = parsed["updater"]["no_update"]
+            self.assertNotIn("5465496001856950230", no_update)
+            if path.name == "unsido.yml":
+                continue
+
+            checked += 1
+            self.assertIn(
+                expected_tag,
+                no_update,
+                f"Expected updated emoji tag in {path.name}: {no_update!r}",
+            )
+
+            plain, entities = tl_html.parse(no_update)
+            self.assertTrue(plain.startswith("🔄 "), f"Unexpected parsed text in {path.name}: {plain!r}")
+            custom_emojis = [
+                ent for ent in entities if isinstance(ent, MessageEntityCustomEmoji)
+            ]
+            self.assertEqual(len(custom_emojis), 1)
+            self.assertEqual(custom_emojis[0].document_id, expected_emoji_id)
+            self.assertEqual(custom_emojis[0].offset, 0)
+
+            self.assertTrue(inline_utils.TG_EMOJI_RE.search(no_update))
+            match = msg_utils.TG_EMOJI_TAG_PATTERN.search(no_update)
+            self.assertIsNotNone(match)
+            self.assertEqual(match[1] or match[2] or match[3], str(expected_emoji_id))
+            self.assertEqual(match[4], "🔄")
+
+        self.assertEqual(checked, 10)
+
+        # Verify unquoted and quoted <tg-emoji> forms parse identically across
+        # herokutl, messages, inline, grep, and rich rendering.
+        self.assertEqual(tl_html.parse(expected_tag), tl_html.parse(quoted_tag))
+        self.assertEqual(
+            grep_utils.filter_rich_lines(expected_tag, "", ""),
+            grep_utils.filter_rich_lines(quoted_tag, "", ""),
+        )
+        rich_block = SimpleNamespace(
+            blocks=[
+                type(
+                    "PageBlockParagraph",
+                    (),
+                    {
+                        "text": type(
+                            "TextCustomEmoji",
+                            (),
+                            {"document_id": expected_emoji_id, "alt": "🔄"},
+                        )()
+                    },
+                )()
+            ]
+        )
+        rendered_rich = rich_utils.rich_message_to_html(rich_block)
+        self.assertEqual(rendered_rich, expected_tag)
+        self.assertEqual(tl_html.parse(rendered_rich), tl_html.parse(quoted_tag))
 
 
 class AliasPersistenceAndSafetyTest(unittest.IsolatedAsyncioTestCase):

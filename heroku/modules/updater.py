@@ -944,7 +944,7 @@ class UpdaterMod(loader.Module):
             except Exception:
                 took = "n/a"
 
-            msg = self.strings["success"].format(utils.ascii_face(), took)
+            msg = self.strings["success"].format(took)
             msg = self._exteragram_text(msg)
 
             if legacy_message_ref := self._parse_legacy_update_message_ref(ms):
@@ -988,12 +988,12 @@ class UpdaterMod(loader.Module):
             if modules_count <= len(self.allmodules.modules):
                 msg = self.strings[
                     "secure_boot_complete" if secure_boot else "full_success"
-                ].format(utils.ascii_face(), took)
+                ].format(took)
             else:
                 fails = modules_count - len(self.allmodules.modules)
                 msg = self.strings[
                     "secure_boot_fail" if secure_boot else "full_fail"
-                ].format(utils.ascii_face(), took, fails)
+                ].format(took, fails)
 
             msg = self._exteragram_text(msg)
 

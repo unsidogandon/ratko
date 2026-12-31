@@ -1608,7 +1608,6 @@ class LoaderMod(loader.Module):
             return self.strings["loaded"].format(
                 modname.strip(),
                 version,
-                utils.ascii_face(),
                 mod_doc if mod_doc else "",
                 "<blockquote expandable>{}</blockquote>".format("\n".join(modhelp)),
                 "\n<blockquote expandable>{}</blockquote>".format(
