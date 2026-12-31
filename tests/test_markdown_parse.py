@@ -62,14 +62,17 @@ def _reference_parse(message, delimiters=None, url_re=None):
                     )
                 )
 
+                dlen = len(delim)
+                open_end = i + dlen
+                close_end = end + dlen
                 for ent in result:
-                    if ent.offset + ent.length > i:
-                        if ent.offset <= i and ent.offset + ent.length >= end + len(
-                            delim
-                        ):
-                            ent.length -= len(delim) * 2
-                        else:
-                            ent.length -= len(delim)
+                    ent_start = ent.offset
+                    ent_end = ent_start + ent.length
+                    if ent_end > i:
+                        ent.length -= (
+                            max(0, min(ent_end, open_end) - max(ent_start, i))
+                            + max(0, min(ent_end, close_end) - max(ent_start, end))
+                        )
 
                 ent = delimiters[delim]
                 if ent == MessageEntityPre:
@@ -89,10 +92,18 @@ def _reference_parse(message, delimiters=None, url_re=None):
                     (message[: m.start()], m.group(1), message[m.end() :])
                 )
 
-                delim_size = m.end() - m.start() - len(m.group(1))
+                m_start = m.start()
+                m_end = m.end()
+                g1_start = m.start(1)
+                g1_end = m.end(1)
                 for ent in result:
-                    if ent.offset + ent.length > m.start():
-                        ent.length -= delim_size
+                    ent_start = ent.offset
+                    ent_end = ent_start + ent.length
+                    if ent_end > m_start:
+                        ent.length -= (
+                            max(0, min(ent_end, g1_start) - max(ent_start, m_start))
+                            + max(0, min(ent_end, m_end) - max(ent_start, g1_end))
+                        )
 
                 result.append(
                     MessageEntityTextUrl(
