@@ -547,7 +547,7 @@ class Module:
         """
 
         from . import utils  # Avoiding circular import
-        from .loader import USER_INSTALL, VALID_PIP_PACKAGES
+        from .loader import USER_INSTALL, parse_pip_requirements
         from .translations import Strings
 
         def _raise(e: Exception):
@@ -596,22 +596,13 @@ class Module:
                 e.name,
             )
             # Let's try to reinstall dependencies
-            try:
-                requirements = list(
-                    filter(
-                        lambda x: not x.startswith(("-", "_", ".")),
-                        map(
-                            str.strip,
-                            VALID_PIP_PACKAGES.search(code)[1].split(),
-                        ),
-                    )
-                )
-            except TypeError:
+            requirements = parse_pip_requirements(code)
+            if not requirements:
                 logger.warning(
                     "No valid pip packages specified in code, attemping"
                     " installation from error"
                 )
-                requirements = [e.name]
+                requirements = [e.name] if e.name else []
 
             logger.debug("Installing requirements: %s", requirements)
 

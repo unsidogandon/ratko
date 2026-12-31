@@ -21,10 +21,12 @@ import importlib
 import importlib.machinery
 import importlib.util
 import inspect
+import io
 import logging
 import os
 import re
 import sys
+import tokenize
 import typing
 from functools import partial, wraps
 from operator import attrgetter
@@ -107,6 +109,7 @@ __all__ = [
     "inline_everyone",
     "loop",
     "need_update",
+    "parse_pip_requirements",
     "resolve_missing_requirement",
 ]
 
@@ -142,10 +145,10 @@ class Placeholder:
 
 
 VALID_PIP_PACKAGES = re.compile(
-    r"^\s*# ?requires:(?: ?)((?:{url} )*(?:{url}))\s*$".format(
+    r"^#[ \t]*requires:[ \t]*((?:{url})(?:[ \t]+{url})*)[ \t\r]*$".format(
         url=r"[-[\]_.~:/?#@!$&'()*+,;%<=>a-zA-Z0-9]+"
     ),
-    re.MULTILINE,
+    re.MULTILINE | re.IGNORECASE,
 )
 
 VALID_APT_PACKAGES = re.compile(
@@ -154,6 +157,144 @@ VALID_APT_PACKAGES = re.compile(
     ),
     re.MULTILINE,
 )
+
+
+def _callable_accepts_kwarg(func: typing.Any, kwarg: str) -> bool:
+    side_effect = getattr(func, "side_effect", None)
+    wraps_target = getattr(func, "_mock_wraps", None)
+    if callable(side_effect) and not (
+        isinstance(side_effect, type) and issubclass(side_effect, BaseException)
+    ):
+        target = side_effect
+    elif callable(wraps_target):
+        target = wraps_target
+    elif type(func).__module__.startswith("unittest.mock"):
+        return True
+    else:
+        target = func
+
+    try:
+        params = inspect.signature(target).parameters.values()
+    except (TypeError, ValueError):
+        return False
+
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        or (
+            param.name == kwarg
+            and param.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        )
+        for param in params
+    )
+
+
+def parse_pip_requirements(doc: str) -> list[str]:
+    if isinstance(doc, bytes):
+        doc = doc.decode("utf-8", errors="ignore")
+    if not isinstance(doc, str) or not doc:
+        return []
+
+    doc = doc.lstrip("\ufeff")
+
+    def _strip_inline_comment(text: str) -> str:
+        return re.sub(r"[ \t]+#.*$", "", text).rstrip("\r\n")
+
+    def _normalize_pep508_spacing(payload: str) -> str:
+        payload = _strip_inline_comment(payload).strip()
+        if not payload:
+            return ""
+        payload = re.sub(
+            r"\[([^\]]*)\]",
+            lambda m: "[" + re.sub(r"[ \t]+", "", m.group(1)) + "]",
+            payload,
+        )
+        payload = re.sub(
+            r"[ \t]*,[ \t]*(===|==|!=|<=|>=|~=|<|>)",
+            r",\1",
+            payload,
+        )
+        payload = re.sub(
+            r"[ \t]*(===|==|!=|<=|>=|~=|<|>)[ \t]*",
+            r"\1",
+            payload,
+        )
+        return payload
+
+    def _split_token(token: str) -> list[str]:
+        token = token.strip().rstrip(",")
+        if not token:
+            return []
+        parts: list[str] = []
+        buf: list[str] = []
+        bracket_depth = 0
+        length = len(token)
+        for idx, ch in enumerate(token):
+            if ch == "[":
+                bracket_depth += 1
+                buf.append(ch)
+            elif ch == "]":
+                if bracket_depth > 0:
+                    bracket_depth -= 1
+                buf.append(ch)
+            elif ch == "," and bracket_depth == 0:
+                next_ch = token[idx + 1] if idx + 1 < length else ""
+                if next_ch in "<>=!~":
+                    buf.append(ch)
+                else:
+                    part = "".join(buf).strip()
+                    if part:
+                        parts.append(part)
+                    buf = []
+            else:
+                buf.append(ch)
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+        return parts
+
+    comments: list[str] = []
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(doc).readline):
+            if tok.type == tokenize.COMMENT and tok.start[1] == 0:
+                comments.append(_strip_inline_comment(tok.string))
+    except (tokenize.TokenError, IndentationError) as exc:
+        if not comments and "multi-line string" not in str(exc):
+            for line in doc.splitlines():
+                if line.startswith("#"):
+                    comments.append(_strip_inline_comment(line))
+
+    if not comments:
+        return []
+
+    comment_doc = "\n".join(comments)
+    pattern = VALID_PIP_PACKAGES
+    if hasattr(pattern, "finditer"):
+        matches = pattern.finditer(comment_doc)
+    else:
+        match = pattern.search(comment_doc)
+        matches = (match,) if match else ()
+
+    requirements: list[str] = []
+    seen: set[str] = set()
+    for match in matches:
+        if not match:
+            continue
+        payload = match.group(1) if hasattr(match, "group") else match[1]
+        payload = _normalize_pep508_spacing(payload)
+        if not payload:
+            continue
+        for raw_token in payload.split():
+            for token in _split_token(raw_token):
+                if not token or token.startswith(("-", "_", ".", "<", ">", "=", "!", "~")):
+                    continue
+                if token not in seen:
+                    seen.add(token)
+                    requirements.append(token)
+    return requirements
 
 IMPORT_PIP_ALIASES = {
     "sklearn": "scikit-learn",
@@ -1036,19 +1177,9 @@ class Modules:
                     if isinstance(data, bytes):
                         data = data.decode("utf-8", errors="ignore")
 
-                    match = VALID_PIP_PACKAGES.search(data)
-                    if not match:
+                    requirements = parse_pip_requirements(data)
+                    if not requirements:
                         raise
-
-                    requirements = list(
-                        filter(
-                            lambda x: not x.startswith(("-", "_", ".")),
-                            map(
-                                str.strip,
-                                match.group(1).split(),
-                            ),
-                        )
-                    )
 
                     missing_req = resolve_missing_requirement(e)
                     if missing_req and missing_req.lower() not in {
@@ -1056,11 +1187,11 @@ class Modules:
                     }:
                         requirements.append(missing_req)
 
-                    if not requirements:
-                        raise
-
-                    result = await self.lookup("LoaderMod").install_requirements(
-                        requirements
+                    install_reqs = self.lookup("LoaderMod").install_requirements
+                    result = await (
+                        install_reqs(requirements, force=True)
+                        if _callable_accepts_kwarg(install_reqs, "force")
+                        else install_reqs(requirements)
                     )
 
                     importlib.invalidate_caches()
@@ -1979,7 +2110,9 @@ class Modules:
         await self._wait_module_tasks(tasks, module, "task cancellation")
 
         async def unload():
-            await module.on_unload()
+            result = module.on_unload()
+            if inspect.isawaitable(result):
+                await result
 
         await self._wait_module_tasks(
             {asyncio.create_task(unload())}, module, "on_unload"

@@ -8,6 +8,7 @@ import contextlib
 import copy
 import enum
 import functools
+import hashlib
 import html
 import inspect
 import json
@@ -128,6 +129,7 @@ class DatabasePersistenceTest(unittest.TestCase):
             "collections": collections,
             "contextlib": contextlib,
             "copy": copy,
+            "hashlib": hashlib,
             "json": json,
             "orjson": orjson,
             "os": os,
@@ -1170,6 +1172,33 @@ class GitPollerTest(unittest.IsolatedAsyncioTestCase):
         await self.poller(self.module)
         self.module._get_update_state.assert_not_called()
 
+    def test_poller_loop_interval_matches_git_fetch_interval(self):
+        tree = ast.parse((ROOT / "heroku/modules/updater.py").read_text())
+        updater_cls = next(
+            node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "UpdaterMod"
+        )
+        fetch_interval = next(
+            ast.literal_eval(stmt.value)
+            for stmt in updater_cls.body
+            if isinstance(stmt, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "_GIT_FETCH_INTERVAL" for t in stmt.targets)
+        )
+        poller_def = next(
+            stmt
+            for stmt in updater_cls.body
+            if isinstance(stmt, ast.AsyncFunctionDef) and stmt.name == "poller"
+        )
+        loop_dec = next(
+            dec
+            for dec in poller_def.decorator_list
+            if isinstance(dec, ast.Call)
+            and isinstance(dec.func, ast.Attribute)
+            and dec.func.attr == "loop"
+        )
+        interval_kw = next(kw for kw in loop_dec.keywords if kw.arg == "interval")
+        self.assertEqual(ast.literal_eval(interval_kw.value), 300)
+        self.assertEqual(ast.literal_eval(interval_kw.value), fetch_interval)
+
 
 class RuntimeInfoTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -1286,6 +1315,7 @@ class ContentChannelOptimizationTest(unittest.IsolatedAsyncioTestCase):
             "collections": collections,
             "contextlib": contextlib,
             "copy": copy,
+            "hashlib": hashlib,
             "json": json,
             "logging": logging,
             "os": os,

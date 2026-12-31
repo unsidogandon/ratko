@@ -19,6 +19,7 @@ import difflib
 import functools
 import hashlib
 import importlib
+import importlib.metadata
 import inspect
 import io
 import logging
@@ -719,7 +720,36 @@ class LoaderMod(loader.Module):
             photo="https://raw.githubusercontent.com/unsidogandon/ratko/main/banner.jpg",
         )
 
-    async def install_requirements(self, requirements: list):
+    @staticmethod
+    def _is_requirement_installed(requirement: str) -> bool:
+        if not isinstance(requirement, str) or not requirement:
+            return False
+        if re.search(r"[<>=!~;@\[\s:/]", requirement):
+            return False
+        try:
+            importlib.metadata.distribution(requirement)
+            return True
+        except (importlib.metadata.PackageNotFoundError, ValueError):
+            return False
+
+    async def install_requirements(
+        self, requirements: list, *, force: bool = False
+    ) -> bool:
+        if not requirements:
+            return True
+
+        if force:
+            to_install = list(requirements)
+        else:
+            to_install = [
+                req
+                for req in requirements
+                if not self._is_requirement_installed(req)
+            ]
+            if not to_install:
+                logger.debug("Requirements already satisfied: %s", requirements)
+                return True
+
         is_venv = hasattr(sys, "real_prefix") or sys.prefix != getattr(
             sys, "base_prefix", sys.prefix
         )
@@ -735,7 +765,7 @@ class LoaderMod(loader.Module):
             "--disable-pip-version-check",
             "--no-warn-script-location",
             *(["--user"] if need_user_flag else []),
-            *requirements,
+            *to_install,
         ]
 
         utils.ensure_child_watcher()
@@ -873,6 +903,8 @@ class LoaderMod(loader.Module):
         _raise_install_errors: bool = False,
         _loaded_modules: list | None = None,
         boot_update: bool = False,
+        _attempted_requirements: set[str] | None = None,
+        _requires_can_force_retry: bool = False,
     ) -> bool:
         module_label = name or origin
 
@@ -939,20 +971,7 @@ class LoaderMod(loader.Module):
         developer = developer.group(1) if developer else False
 
         if not did_requires:
-            requirements = []
-            try:
-                requirements = list(
-                    filter(
-                        lambda x: not x.startswith(("-", "_", ".")),
-                        map(
-                            str.strip,
-                            loader.VALID_PIP_PACKAGES.search(doc)[1].split(),
-                        ),
-                    )
-                )
-            except TypeError:
-                pass
-
+            requirements = loader.parse_pip_requirements(doc)
             if requirements:
                 result = await self.install_requirements(requirements)
                 if not result:
@@ -970,6 +989,7 @@ class LoaderMod(loader.Module):
 
                 kwargs = utils.get_kwargs()
                 kwargs["did_requires"] = True
+                kwargs["_requires_can_force_retry"] = True
 
                 return await self.load_module(**kwargs)  # Try again
 
@@ -1070,29 +1090,30 @@ class LoaderMod(loader.Module):
                 top_pkg = exc_name.split(".", 1)[0]
                 declared_requirements = []
                 if (
-                    not did_requires
+                    (not did_requires or _requires_can_force_retry)
                     and top_pkg.lower()
                     not in getattr(loader, "INTERNAL_IMPORT_PACKAGES", ())
                 ):
-                    match = loader.VALID_PIP_PACKAGES.search(doc)
-                    if match:
-                        declared_requirements = list(
-                            filter(
-                                lambda x: not x.startswith(("-", "_", ".")),
-                                map(str.strip, match.group(1).split()),
-                            )
-                        )
+                    declared_requirements = loader.parse_pip_requirements(doc)
 
+                next_attempted: set[str] | None = None
+                retry_declared = False
                 if declared_requirements:
                     requirements = declared_requirements
-                    retry_flag = "did_requires"
+                    retry_declared = True
                     exc_label = exc_name or requirements[0]
                 else:
                     req_name = loader.resolve_missing_requirement(e)
                     if not req_name:
                         raise
 
-                    if did_requirements:
+                    attempted = (
+                        set(_attempted_requirements)
+                        if _attempted_requirements
+                        else set()
+                    )
+                    req_key = req_name.lower()
+                    if did_requirements or req_key in attempted or len(attempted) >= 5:
                         logger.error(
                             "Module %s still requires missing dependency %s after installation",
                             module_label,
@@ -1111,8 +1132,9 @@ class LoaderMod(loader.Module):
 
                         return False
 
+                    attempted.add(req_key)
+                    next_attempted = attempted
                     requirements = [req_name]
-                    retry_flag = "did_requirements"
                     exc_label = exc_name or req_name
 
                 logger.info(
@@ -1132,7 +1154,12 @@ class LoaderMod(loader.Module):
                         ),
                     )
 
-                result = await self.install_requirements(requirements)
+                install_reqs = self.install_requirements
+                result = await (
+                    install_reqs(requirements, force=True)
+                    if loader._callable_accepts_kwarg(install_reqs, "force")
+                    else install_reqs(requirements)
+                )
                 if not result:
                     logger.error(
                         "Module %s dependency installation failed: %s",
@@ -1147,7 +1174,13 @@ class LoaderMod(loader.Module):
                 importlib.invalidate_caches()
 
                 kwargs = utils.get_kwargs()
-                kwargs[retry_flag] = True
+                if retry_declared:
+                    kwargs["did_requires"] = True
+                    kwargs["_requires_can_force_retry"] = False
+                if next_attempted is not None:
+                    kwargs["_attempted_requirements"] = next_attempted
+                    if len(next_attempted) >= 5:
+                        kwargs["did_requirements"] = True
 
                 return await self.load_module(**kwargs)  # Try again
             except CoreOverwriteError as e:

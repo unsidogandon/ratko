@@ -775,5 +775,86 @@ class FormatFileSizeTest(unittest.TestCase):
         self.assertEqual(huge, "1048576.0 TB")
 
 
+class CorePolishRegressionTest(unittest.IsolatedAsyncioTestCase):
+    """Tests for UpdaterMod.poller interval and lazy emoji patching in handle_incoming."""
+
+    def test_updater_poller_interval_is_300(self):
+        self.assertEqual(UpdaterMod.poller.interval, 300)
+        self.assertEqual(UpdaterMod.poller.interval, UpdaterMod._GIT_FETCH_INTERVAL)
+
+    def _make_dispatcher(self, db_data, watchers, tag_result=False):
+        dispatcher = object.__new__(CommandDispatcher)
+        dispatcher._db = _FakeDB({"heroku.main": db_data})
+        dispatcher._patch_message_emoji_methods = MagicMock(side_effect=lambda msg: msg)
+        dispatcher._handle_tags = AsyncMock(return_value=tag_result)
+        dispatcher.watcher_exc = lambda *a, **kw: None
+        dispatcher.future_dispatcher = AsyncMock()
+        dispatcher._modules = SimpleNamespace(watchers=list(watchers))
+        return dispatcher
+
+    def _make_watcher(self, name="DummyWatch", mod_name="dummy.watch"):
+        cls = type(
+            name,
+            (),
+            {
+                "__module__": mod_name,
+                "strings": {"name": name},
+                "watcher": AsyncMock(),
+            },
+        )
+        return cls().watcher
+
+    def _make_event(self, chat_id=-1001234567890):
+        msg = SimpleNamespace(
+            chat_id=chat_id,
+            is_private=False,
+            out=False,
+            text="hi",
+            raw_text="hi",
+        )
+        return SimpleNamespace(message=msg)
+
+    async def test_handle_incoming_skips_emoji_patch_when_blocklisted_or_unmatched(self):
+        w1 = self._make_watcher()
+
+        # 1. Blocklisted chat -> zero emoji patching
+        d_bl = self._make_dispatcher({"blacklist_chats": [1234567890]}, [w1])
+        await d_bl.handle_incoming(self._make_event(-1001234567890))
+        d_bl._patch_message_emoji_methods.assert_not_called()
+
+        # 2. Zero watchers -> zero emoji patching
+        d_empty = self._make_dispatcher({}, [])
+        await d_empty.handle_incoming(self._make_event(-1001234567890))
+        d_empty._patch_message_emoji_methods.assert_not_called()
+
+        # 3. All watchers rejected by _handle_tags -> zero emoji patching
+        d_nomatch = self._make_dispatcher({}, [w1], tag_result=True)
+        await d_nomatch.handle_incoming(self._make_event(-1001234567890))
+        d_nomatch._patch_message_emoji_methods.assert_not_called()
+
+    async def test_handle_incoming_patches_emoji_methods_once_when_watchers_match(self):
+        w1 = self._make_watcher("WatchOne", "dummy.one")
+        w2 = self._make_watcher("WatchTwo", "dummy.two")
+        dispatcher = self._make_dispatcher({}, [w1, w2], tag_result=False)
+
+        tasks = []
+
+        def fake_ensure_future(coro):
+            task = asyncio.create_task(coro)
+            tasks.append(task)
+            return task
+
+        event = self._make_event(-1001234567890)
+        with patch(
+            "heroku.dispatcher.asyncio.ensure_future", side_effect=fake_ensure_future
+        ):
+            await dispatcher.handle_incoming(event)
+            if tasks:
+                await asyncio.gather(*tasks)
+
+        dispatcher._patch_message_emoji_methods.assert_called_once_with(event.message)
+        self.assertEqual(dispatcher.future_dispatcher.await_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

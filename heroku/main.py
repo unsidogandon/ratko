@@ -1406,6 +1406,77 @@ class Heroku:
         except Exception:
             logging.exception("Badge error")
 
+    async def _notify_writes_blocked(
+        self,
+        client: CustomTelegramClient,
+        db: database.Database,
+        translator: Translator | None,
+    ) -> None:
+        if not getattr(db, "_writes_blocked", False):
+            return
+
+        try:
+            prefix = None
+            db_get = getattr(db, "get", None)
+            if callable(db_get):
+                with contextlib.suppress(Exception):
+                    prefix = db_get(__name__, "command_prefix", None)
+            if not isinstance(prefix, str) or not prefix:
+                prefix = "."
+
+            raw_reason = (
+                getattr(db, "_write_block_reason", None) or "database load failed"
+            )
+            reason = utils.escape_html(str(raw_reason))
+
+            getkey = (
+                getattr(translator, "getkey", None)
+                if translator is not None
+                else None
+            )
+
+            backup_line = ""
+            backup_path = getattr(db, "_corrupt_backup_path", None)
+            if backup_path is not None:
+                backup_name = (
+                    backup_path.name
+                    if isinstance(backup_path, Path)
+                    else Path(str(backup_path)).name
+                )
+                if backup_name:
+                    backup_tpl = (
+                        getkey("main.db_writes_blocked_backup")
+                        if callable(getkey)
+                        else False
+                    )
+                    if not isinstance(backup_tpl, str) or not backup_tpl:
+                        backup_tpl = "\nCorrupt copy saved as <code>{backup}</code>."
+                    backup_line = backup_tpl.format(
+                        backup=utils.escape_html(backup_name)
+                    )
+
+            tpl = getkey("main.db_writes_blocked") if callable(getkey) else False
+            if not isinstance(tpl, str) or not tpl:
+                tpl = (
+                    "⚠️ <b>Database failed to load</b> (<code>{reason}</code>).\n\n"
+                    "Writes are currently <b>blocked</b> (fail-closed) to protect "
+                    "your existing data.{backup_line}\n\n"
+                    "Recover your database with <code>{prefix}restoredb</code> or "
+                    "<code>{prefix}restoreall</code>."
+                )
+
+            text = tpl.format(
+                reason=reason,
+                backup_line=backup_line,
+                prefix=utils.escape_html(prefix),
+            )
+            await client.send_message("me", text, parse_mode="HTML")
+        except Exception as exc:
+            logging.warning(
+                "Failed to send writes-blocked notification to Saved Messages: %s",
+                exc,
+            )
+
     async def _add_dispatcher(
         self,
         client: CustomTelegramClient,
@@ -1529,6 +1600,7 @@ class Heroku:
             print("все ратко запустилось")
 
         badge_task = None
+        notify_blocked_task = None
         try:
             if first:
                 badge_task = asyncio.ensure_future(self._badge(client))
@@ -1541,12 +1613,29 @@ class Heroku:
 
                 badge_task.add_done_callback(_consume_badge)
 
+            if getattr(db, "_writes_blocked", False):
+                notify_blocked_task = asyncio.ensure_future(
+                    self._notify_writes_blocked(client, db, translator)
+                )
+
+                def _consume_notify(task: asyncio.Future) -> None:
+                    if not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None:
+                            logging.warning(
+                                "Background writes-blocked notification failed: %s",
+                                exc,
+                            )
+
+                notify_blocked_task.add_done_callback(_consume_notify)
+
             await client.run_until_disconnected()
         finally:
-            if badge_task is not None and not badge_task.done():
-                badge_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await badge_task
+            for bg_task in (badge_task, notify_blocked_task):
+                if bg_task is not None and not bg_task.done():
+                    bg_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await bg_task
 
     async def _main(self):
         """Main entrypoint"""

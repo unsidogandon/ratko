@@ -231,7 +231,7 @@ class UpdaterMod(loader.Module):
         except Exception:
             return ""
 
-    @loader.loop(interval=60, autostart=True)
+    @loader.loop(interval=300, autostart=True)
     async def poller(self):
         if NO_GIT:
             return

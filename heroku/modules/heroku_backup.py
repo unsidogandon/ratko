@@ -308,6 +308,10 @@ class HerokuBackupMod(loader.Module):
         prev_db = copy.deepcopy(dict(self._db))
         was_blocked = bool(getattr(self._db, "_writes_blocked", False))
         prev_warned = bool(getattr(self._db, "_write_block_warned", False))
+        has_corrupt_backup = hasattr(self._db, "_corrupt_backup_path")
+        prev_corrupt_backup = getattr(self._db, "_corrupt_backup_path", None)
+        has_block_reason = hasattr(self._db, "_write_block_reason")
+        prev_block_reason = getattr(self._db, "_write_block_reason", None)
         prev_last_saved = getattr(self._db, "_last_saved_data", None)
         prev_redis_dirty = bool(getattr(self._db, "_redis_dirty", False))
         has_saved_cells = hasattr(self._db, "_saved_cells")
@@ -409,6 +413,10 @@ class HerokuBackupMod(loader.Module):
                 self._db._writes_blocked = was_blocked
             if hasattr(self._db, "_write_block_warned"):
                 self._db._write_block_warned = prev_warned
+            if has_corrupt_backup:
+                self._db._corrupt_backup_path = prev_corrupt_backup
+            if has_block_reason:
+                self._db._write_block_reason = prev_block_reason
             if hasattr(self._db, "_last_saved_data"):
                 self._db._last_saved_data = prev_last_saved
             if hasattr(self._db, "_redis_dirty"):

@@ -6,6 +6,7 @@ import contextlib
 import copy
 import enum
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -92,6 +93,7 @@ def make_database_factory(extra_namespace=None):
         "collections": collections,
         "contextlib": contextlib,
         "copy": copy,
+        "hashlib": hashlib,
         "json": json,
         "logging": logging,
         "orjson": orjson,
@@ -1183,6 +1185,257 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dict(db), payload)
         self.assertEqual(read_sqlite_kv(db._db_file), payload)
         self.assertEqual(len(dumps_calls), 3)
+
+    def test_saved_cells_store_32_byte_sha256_digests_across_saves_and_reads(self):
+        db = self.make_db(tg_id=107)
+        large_blob = "x" * 16384
+        db.set("BigMod", "payload", large_blob)
+        db.set("BigMod", "count", 1)
+        self.assertTrue(db.save())
+
+        expected_payload_digest = hashlib.sha256(
+            orjson.dumps(large_blob, option=orjson.OPT_NON_STR_KEYS)
+        ).digest()
+        expected_count_digest = hashlib.sha256(
+            orjson.dumps(1, option=orjson.OPT_NON_STR_KEYS)
+        ).digest()
+        self.assertEqual(
+            db._saved_cells,
+            {
+                ("BigMod", "payload"): expected_payload_digest,
+                ("BigMod", "count"): expected_count_digest,
+            },
+        )
+        for digest in db._saved_cells.values():
+            self.assertIsInstance(digest, bytes)
+            self.assertEqual(len(digest), 32)
+
+        # Incremental save updates digest and persists actual JSON value
+        db._dirty_keys.add(("BigMod", "count"))
+        db["BigMod"]["count"] = 2
+        self.assertTrue(db.save(_incremental=True))
+        self.assertEqual(
+            db._saved_cells[("BigMod", "count")],
+            hashlib.sha256(orjson.dumps(2, option=orjson.OPT_NON_STR_KEYS)).digest(),
+        )
+        self.assertEqual(read_sqlite_kv(db._db_file)["BigMod"]["count"], 2)
+
+        # Full diff save detects direct nested/dict edits and deletions
+        db["BigMod"]["payload"] = "y" * 8192
+        del db["BigMod"]["count"]
+        self.assertTrue(db.save())
+        self.assertEqual(list(db._saved_cells.keys()), [("BigMod", "payload")])
+        self.assertEqual(len(db._saved_cells[("BigMod", "payload")]), 32)
+        self.assertEqual(
+            read_sqlite_kv(db._db_file),
+            {"BigMod": {"payload": "y" * 8192}},
+        )
+
+        # Fresh read() from SQLite populates 32-byte digests
+        reloaded = self.make_db(tg_id=107)
+        reloaded.read()
+        self.assertEqual(reloaded._saved_cells, db._saved_cells)
+        self.assertEqual(len(reloaded._saved_cells[("BigMod", "payload")]), 32)
+
+        # Legacy JSON migration also stores 32-byte digests (never full raw blobs)
+        migrated = self.make_db(tg_id=108)
+        legacy = self.tmpdir / "config-108.json"
+        legacy.write_text(json.dumps({"BigMod": {"payload": large_blob}}), encoding="utf-8")
+        migrated.read()
+        self.assertEqual(
+            migrated._saved_cells,
+            {("BigMod", "payload"): expected_payload_digest},
+        )
+        self.assertEqual(read_sqlite_kv(migrated._db_file)["BigMod"]["payload"], large_blob)
+
+    def test_partial_collision_save_preserves_disk_rows_without_writing_digests(self):
+        db = self.make_db(tg_id=109)
+        db.set("Mod", "-2", "orig_key")
+        db.set("Mod", "01", "sibling_v1")
+        db.set(7, "k", "orig_owner")
+        db.set("Keep", "x", 1)
+        db.set("Drop", "y", 2)
+        self.assertTrue(db.save())
+        orig_mod_digest = db._saved_cells[("Mod", "-2")]
+        orig_owner_digest = db._saved_cells[("7", "k")]
+
+        # Introduce both a key collision and an owner collision + brand-new colliding owner
+        db["Mod"][-2] = "bad_collision"
+        db["Mod"]["01"] = "sibling_v2"
+        db["7"] = {"k": "hijacked_owner"}
+        db[99] = {"a": 1}
+        db["99"] = {"a": 2}
+        db["Keep"]["x"] = 10
+        del db["Drop"]
+
+        self.assertFalse(db.save())
+        # Disk rows for colliding entries stay valid JSON (never overwritten with 32-byte digests)
+        on_disk = read_sqlite_kv(db._db_file)
+        self.assertEqual(
+            on_disk,
+            {
+                "Mod": {"-2": "orig_key", "01": "sibling_v2"},
+                "7": {"k": "orig_owner"},
+                "Keep": {"x": 10},
+            },
+        )
+        self.assertNotIn("99", on_disk)
+        self.assertNotIn("Drop", on_disk)
+        # All cached digests remain 32 bytes and colliding digests are preserved
+        self.assertEqual(db._saved_cells[("Mod", "-2")], orig_mod_digest)
+        self.assertEqual(db._saved_cells[("7", "k")], orig_owner_digest)
+        self.assertNotIn(("Drop", "y"), db._saved_cells)
+        self.assertNotIn("99", db._saved_owners)
+        for digest in db._saved_cells.values():
+            self.assertEqual(len(digest), 32)
+
+        # Resolving all collisions restores full sync cleanly
+        del db["Mod"][-2]
+        del db["7"]
+        del db[99]
+        del db["99"]
+        self.assertTrue(db.save())
+        self.assertFalse(db._full_sync_needed)
+        self.assertEqual(read_sqlite_kv(db._db_file), on_disk)
+
+    def test_restore_revision_reloads_from_sqlite_and_handles_missing_file(self):
+        db = self.make_db(tg_id=110)
+        db.set("ModA", "key", {"nested": [1, 2]})
+        db["EmptyOwner"] = {}
+        self.assertTrue(db.save())
+
+        db["ModA"]["key"] = object()
+        db["Transient"] = {"temp": True}
+        del db["EmptyOwner"]
+
+        with self.assertRaisesRegex(RuntimeError, "Rewriting database to the last revision"):
+            db.save()
+
+        self.assertEqual(dict(db), {"ModA": {"key": {"nested": [1, 2]}}, "EmptyOwner": {}})
+        self.assertIn("EmptyOwner", db._saved_owners)
+        self.assertEqual(len(db._saved_cells[("ModA", "key")]), 32)
+        self.assertTrue(db.save())
+
+        # Unsaved DB without a SQLite file on disk must fail cleanly without creating one
+        unsaved = self.make_db(tg_id=111)
+        unsaved["Bad"] = {"v": 1}
+        unsaved["Bad"]["v"] = object()
+        with self.assertRaisesRegex(RuntimeError, "Can't find revision"):
+            unsaved.save()
+        self.assertFalse(unsaved._db_file.exists())
+
+    def test_corrupt_backup_path_and_write_block_reason_lifecycle(self):
+        # Corrupt SQLite file records both reason and backup path
+        db = self.make_db(tg_id=112)
+        db._db_file.write_bytes(b"not-sqlite-header")
+        db.read()
+        self.assertTrue(db._writes_blocked)
+        self.assertEqual(db._write_block_reason, "corrupt SQLite database")
+        self.assertIsNotNone(db._corrupt_backup_path)
+        self.assertTrue(db._corrupt_backup_path.exists())
+
+        # unblock_writes clears both metadata fields
+        db.unblock_writes()
+        self.assertFalse(db._writes_blocked)
+        self.assertIsNone(db._write_block_reason)
+        self.assertIsNone(db._corrupt_backup_path)
+
+        # Symlink path records unsafe reason and no backup path
+        sym_db = self.make_db(tg_id=113)
+        target = self.tmpdir / "outside.db"
+        target.write_bytes(b"outside")
+        sym_db._db_file.symlink_to(target)
+        sym_db.read()
+        self.assertTrue(sym_db._writes_blocked)
+        self.assertEqual(sym_db._write_block_reason, "unsafe symlink database path")
+        self.assertIsNone(sym_db._corrupt_backup_path)
+
+        # Clean read clears any prior reason/backup metadata
+        clean_db = self.make_db(tg_id=114)
+        clean_db._write_block_reason = "stale"
+        clean_db._corrupt_backup_path = target
+        clean_db.read()
+        self.assertFalse(clean_db._writes_blocked)
+        self.assertIsNone(clean_db._write_block_reason)
+        self.assertIsNone(clean_db._corrupt_backup_path)
+
+    def test_restore_revision_is_non_mutating_on_corrupt_or_foreign_sqlite_files(self):
+        # 1. 0-byte corrupt DB after read() + unblock_writes() -> must NOT mutate file,
+        #    must NOT assign _conn, and must NOT wipe self to {}
+        db0 = self.make_db(tg_id=115)
+        db0._db_file.write_bytes(b"")
+        db0.read()
+        self.assertTrue(db0._writes_blocked)
+        db0.unblock_writes()
+        self.assertTrue(db0._replace_corrupt_on_save)
+        dict.__setitem__(db0, "KeepInMem", {"k": "v"})
+
+        with self.assertRaisesRegex(RuntimeError, "Can't find revision"):
+            db0._restore_revision()
+
+        self.assertEqual(db0._db_file.read_bytes(), b"")
+        self.assertIsNone(db0._conn)
+        self.assertEqual(dict(db0), {"KeepInMem": {"k": "v"}})
+
+        # 2. Foreign valid SQLite DB without a 'kv' table -> must NOT create tables,
+        #    must NOT mutate file, must NOT assign _conn, and must NOT wipe self
+        db_foreign = self.make_db(tg_id=116)
+        fconn = sqlite3.connect(str(db_foreign._db_file))
+        try:
+            fconn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+            fconn.execute("INSERT INTO unrelated VALUES (1)")
+            fconn.commit()
+        finally:
+            fconn.close()
+        before_bytes = db_foreign._db_file.read_bytes()
+        db_foreign._last_saved_data = True
+        dict.__setitem__(db_foreign, "KeepInMem", {"k": "v"})
+
+        with self.assertRaisesRegex(RuntimeError, "Can't find revision"):
+            db_foreign._restore_revision()
+
+        self.assertEqual(db_foreign._db_file.read_bytes(), before_bytes)
+        self.assertIsNone(db_foreign._conn)
+        self.assertEqual(dict(db_foreign), {"KeepInMem": {"k": "v"}})
+        # Confirm no kv/owners table was created on the foreign DB
+        check_conn = sqlite3.connect(str(db_foreign._db_file))
+        try:
+            tables = {
+                row[0]
+                for row in check_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+        finally:
+            check_conn.close()
+        self.assertEqual(tables, {"unrelated"})
+
+    def test_restore_revision_reads_last_committed_snapshot_ignoring_uncommitted_tx(self):
+        db = self.make_db(tg_id=117)
+        db.set("Mod", "val", "committed")
+        self.assertTrue(db.save())
+        self.assertIsNotNone(db._conn)
+
+        # Start an uncommitted write transaction on self._conn
+        db._conn.execute("BEGIN IMMEDIATE")
+        db._conn.execute(
+            "INSERT OR REPLACE INTO kv (owner, key, value) VALUES (?, ?, ?)",
+            ("Mod", "val", orjson.dumps("uncommitted_leak")),
+        )
+        db._conn.execute(
+            "INSERT OR REPLACE INTO kv (owner, key, value) VALUES (?, ?, ?)",
+            ("GhostMod", "x", orjson.dumps(999)),
+        )
+        try:
+            db["Mod"]["val"] = object()
+            with self.assertRaisesRegex(
+                RuntimeError, "Rewriting database to the last revision"
+            ):
+                db._restore_revision()
+            self.assertEqual(dict(db), {"Mod": {"val": "committed"}})
+            self.assertNotIn("GhostMod", db)
+        finally:
+            db._conn.execute("ROLLBACK")
 
 
 class RedisDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):

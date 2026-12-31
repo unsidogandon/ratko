@@ -816,3 +816,7 @@ command_conflicts:
   used: "Команда уже выбрана."
   unavailable: "<tg-emoji emoji-id=5870657884844462243>❌</tg-emoji> Команда больше недоступна."
   failed: "<tg-emoji emoji-id=5870931487146119264>❗</tg-emoji> Не удалось показать выбор модуля. Проверь инлайн-бота."
+
+$main:
+  db_writes_blocked: "⚠️ <b>Не удалось загрузить базу данных</b> (<code>{reason}</code>).\n\nЗапись в БД сейчас <b>заблокирована</b> (fail-closed), чтобы не потерять сохранённые данные.{backup_line}\n\nВосстанови базу командой <code>{prefix}restoredb</code> или <code>{prefix}restoreall</code>."
+  db_writes_blocked_backup: "\nПовреждённая копия сохранена как <code>{backup}</code>."

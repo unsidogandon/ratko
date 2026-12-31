@@ -49,7 +49,9 @@
   - `InlineManager.prewarm_bot_client()` starts the bot MTProto handshake before module loading and is adopted in `register_manager()`.
   - `Events._iter_callback_buttons` (`heroku/inline/events.py`) caches a callback-data index over `_units`; mutations in `form.py`, `gallery.py`, `list.py`, etc. must invalidate `_callback_index`.
 - **Startup & hot-path caches**:
-  - `Database.get_nocopy()` is used on read-only hot paths; local persistence uses SQLite WAL with incremental `_dirty_keys` writes on debounced `_flush()` (`save(_incremental=True)`), full diff sync on explicit `save()`, atomic temp-file replacement for migration/recovery, and fail-closed `_writes_blocked` on corrupt DB/Redis (lifted explicitly via `unblock_writes()` on validated restores). Backups remain JSON.
+  - **Two-stage boot**: `amain()` overlaps `InlineManager.register_manager()` with Stage 1 core loading (`register_all(None, no_external=True)` → core ready + restart Message #1), then Stage 2 loads local external modules asynchronously in `LoaderMod._update_modules()` via `register_external()` / `init_external_modules()` (+ restart Message #2).
+  - **`.dlmod` local persistence**: `save_module_fs()` persists `http(s)://` modules to `loaded_modules/<Class>_<tg_id>.py`, `_register_modules()` restores their URL `__origin__` from the DB on boot, and `auto_update_modules=True` skips unchanged remote sources via normalized SHA-256 comparison.
+  - `Database.get_nocopy()` is used on read-only hot paths; local persistence uses SQLite WAL with incremental `_dirty_keys` writes on debounced `_flush()` (`save(_incremental=True)`), full diff sync on explicit `save()`, `_saved_cells` storing 32-byte SHA-256 cell digests (`_restore_revision()` reloads the last committed snapshot directly from SQLite on local serialization errors), atomic temp-file replacement for migration/recovery, and fail-closed `_writes_blocked` on corrupt DB/Redis (lifted explicitly via `unblock_writes()` on validated restores, with an owner warning sent to Saved Messages `"me"` on boot when `_writes_blocked = True`). Backups remain JSON.
   - Language packs (`heroku/langpacks/*.yml`) are loaded lazily and cached as parsed JSON in `loaded_modules/core-langpacks/` so `ruamel.yaml` is not imported on warm start.
   - External modules are compiled through a SHA-256 marshal cache in `loaded_modules/bytecode-cache/`; module unload/reload must call `unregister_event_handlers` so Telethon handlers do not leak across reloads.
   - Reaction-only edits are filtered via `CommandDispatcher._message_states` (`keep_message_state`, enabled by default) so reactions do not re-execute commands.
@@ -57,8 +59,9 @@
   - `auto_update_modules` (`heroku/modules/loader.py`) defaults to `False` so boot loads local `loaded_modules/*.py` without executing freshly downloaded remote code.
   - `heroku/_internal.py` redacts registered secrets and token patterns from all logs via `RatkoFormatter`.
   - `heroku/secure/patcher.py` refuses unencrypted Unix-socket proxies unless `HEROKU_ALLOW_INSECURE_PROXY=1`.
-- **Updates & Docker**:
+- **Updates, CI & Docker**:
   - `.update` refuses dirty tracked trees and non-fast-forward histories (`git merge --ff-only`).
+  - GitHub Actions runs the unittest suite, `compileall`, and shell syntax checks across a Python `3.10–3.15` matrix (`.github/workflows/tests.yml`).
   - Docker sets `DOCKER=true`, `RATKO_NO_GIT=1`, `HEROKU_NO_GIT=1`, `--no-git`, persists state in `/data`, and disables in-process `.update`.
   - Pushing to `main` triggers `.github/workflows/docker-deploy.yml`, which builds and pushes `ghcr.io/unsidogandon/ratko:latest`.
 

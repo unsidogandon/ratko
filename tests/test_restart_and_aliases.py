@@ -1445,6 +1445,137 @@ class MainStartupOptimizationTest(unittest.IsolatedAsyncioTestCase):
         run_sync_mock.assert_awaited_once()
         self.assertTrue(callable(run_sync_mock.await_args.args[0]))
 
+    async def test_notify_writes_blocked_sends_warning_swallows_errors_and_noops_when_unblocked(self):
+        app = self._make_heroku_stub()
+        client = SimpleNamespace(send_message=AsyncMock())
+
+        # 1. No-op when _writes_blocked is False
+        clean_db = SimpleNamespace(
+            _writes_blocked=False,
+            get=lambda *a, **kw: ".",
+        )
+        await app._notify_writes_blocked(client, clean_db, None)
+        client.send_message.assert_not_awaited()
+
+        # 2. Sends HTML warning to "me" with backup filename ONLY (not full path) & custom prefix
+        blocked_db = SimpleNamespace(
+            _writes_blocked=True,
+            _write_block_reason="corrupt SQLite database",
+            _corrupt_backup_path=Path("/secret/dir/config-42.db.corrupt-20261231-120000"),
+            get=lambda owner, key, default=None: "!" if key == "command_prefix" else default,
+        )
+        en_pack = heroku.main.Translator(client, blocked_db)._get_pack_content(
+            Path("heroku/langpacks/en.yml")
+        )
+        en_translator = SimpleNamespace(getkey=lambda k: en_pack.get(k, False))
+        await app._notify_writes_blocked(client, blocked_db, en_translator)
+        client.send_message.assert_awaited_once()
+        target, text = client.send_message.await_args.args
+        self.assertEqual(target, "me")
+        self.assertEqual(client.send_message.await_args.kwargs.get("parse_mode"), "HTML")
+        self.assertIn("corrupt SQLite database", text)
+        self.assertIn("config-42.db.corrupt-20261231-120000", text)
+        self.assertNotIn("/secret/dir", text)
+        self.assertIn("!restoredb", text)
+        self.assertIn("!restoreall", text)
+
+        # 3. Localized ru.yml template works cleanly
+        client.send_message.reset_mock()
+        ru_pack = heroku.main.Translator(client, blocked_db)._get_pack_content(
+            Path("heroku/langpacks/ru.yml")
+        )
+        ru_translator = SimpleNamespace(getkey=lambda k: ru_pack.get(k, False))
+        await app._notify_writes_blocked(client, blocked_db, ru_translator)
+        client.send_message.assert_awaited_once()
+        ru_text = client.send_message.await_args.args[1]
+        self.assertIn("Не удалось загрузить базу данных", ru_text)
+        self.assertIn("config-42.db.corrupt-20261231-120000", ru_text)
+        self.assertIn("!restoredb", ru_text)
+
+        # 4. Fallback English message when translator is None and no backup path
+        client.send_message.reset_mock()
+        redis_blocked_db = SimpleNamespace(
+            _writes_blocked=True,
+            _write_block_reason="Redis read/validation failed",
+            _corrupt_backup_path=None,
+            get=lambda *a, **kw: None,
+        )
+        await app._notify_writes_blocked(client, redis_blocked_db, None)
+        client.send_message.assert_awaited_once()
+        fb_text = client.send_message.await_args.args[1]
+        self.assertIn("Redis read/validation failed", fb_text)
+        self.assertIn(".restoredb", fb_text)
+        self.assertNotIn("Corrupt copy", fb_text)
+
+        # 5. Swallows send_message errors without crashing boot
+        failing_client = SimpleNamespace(
+            send_message=AsyncMock(side_effect=RuntimeError("network down"))
+        )
+        with patch.object(heroku.main.logging, "warning") as warn_mock:
+            await app._notify_writes_blocked(failing_client, blocked_db, en_translator)
+        warn_mock.assert_called_once()
+
+    async def test_amain_schedules_and_cleans_up_writes_blocked_notification(self):
+        app = self._make_heroku_stub()
+        client, me = self._make_fake_client(connected=True)
+        client.heroku_me = me
+        client.tg_id = me.id
+        client.send_message = AsyncMock()
+
+        notify_started = asyncio.Event()
+        notify_cancelled = asyncio.Event()
+
+        async def slow_notify(_client, _db, _tr):
+            notify_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                notify_cancelled.set()
+                raise
+
+        async def fake_run():
+            await asyncio.wait_for(notify_started.wait(), timeout=2.0)
+
+        client.run_until_disconnected = AsyncMock(side_effect=fake_run)
+
+        fake_db = SimpleNamespace(
+            init=AsyncMock(),
+            ensure_content_channel=AsyncMock(),
+            _writes_blocked=True,
+            _write_block_reason="corrupt SQLite database",
+            _corrupt_backup_path=None,
+        )
+        fake_translator = SimpleNamespace(init=AsyncMock())
+        fake_modules = SimpleNamespace(
+            inline=SimpleNamespace(register_manager=AsyncMock()),
+            register_all=AsyncMock(return_value=[]),
+            send_config=Mock(),
+            send_ready=AsyncMock(),
+            startup_progress=None,
+        )
+
+        with (
+            patch.object(heroku.main.database, "Database", return_value=fake_db),
+            patch.object(heroku.main, "Translator", return_value=fake_translator),
+            patch.object(heroku.main.loader, "Modules", return_value=fake_modules),
+            patch.object(
+                heroku.main,
+                "CommandDispatcher",
+                return_value=SimpleNamespace(
+                    check_security=Mock(),
+                    handle_incoming=AsyncMock(),
+                    handle_command=AsyncMock(),
+                    handle_raw=AsyncMock(),
+                ),
+            ),
+            patch.object(app, "_badge", AsyncMock()),
+            patch.object(app, "_notify_writes_blocked", side_effect=slow_notify),
+        ):
+            await app.amain(True, client)
+
+        self.assertTrue(notify_started.is_set())
+        self.assertTrue(notify_cancelled.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

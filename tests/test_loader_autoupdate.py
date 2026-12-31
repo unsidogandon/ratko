@@ -745,7 +745,9 @@ class AutoUpdateHardeningTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok2)
         for mod in allmodules2.modules:
             self.addCleanup(self._cleanup_module, mod)
-        loader_mod2.install_requirements.assert_awaited_once_with(["pkg>=2.0"])
+        loader_mod2.install_requirements.assert_awaited_once_with(
+            ["pkg>=2.0"], force=True
+        )
 
     async def test_class_rename_at_same_url_unloads_old_class_removes_disk_and_updates_db(self):
         url = "https://example.com/renamed_tool.py"
@@ -2665,6 +2667,492 @@ class TwoStageBootAndRaceTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(loader_mod.fully_loaded)
                 sync_spy.assert_not_called()
                 updater.full_restart_complete.assert_not_awaited()
+
+
+class PipRequirementsImprovementsTest(unittest.IsolatedAsyncioTestCase):
+    def _cleanup_module(self, mod):
+        py_mod = getattr(mod, "__python_module__", None)
+        if py_mod is not None:
+            sys.modules.pop(py_mod.__name__, None)
+
+    def test_parse_pip_requirements_multiline_tolerant_commas_specs_and_search_mock(self):
+        doc = (
+            "# requires:   foo,   bar\t\tbaz\r\n"
+            "# Requires: foo,qux  pkg>=1.0,<2.0  other[a,b]  combo[x,y]>=2.0,!=2.5,nextpkg\n"
+            "#REQUIRES:git+https://github.com/user/repo.git@main#egg=demo -r _bad .bad\n"
+            "# requires:   \n"
+        )
+        self.assertEqual(
+            core_loader.parse_pip_requirements(doc),
+            [
+                "foo",
+                "bar",
+                "baz",
+                "qux",
+                "pkg>=1.0,<2.0",
+                "other[a,b]",
+                "combo[x,y]>=2.0,!=2.5",
+                "nextpkg",
+                "git+https://github.com/user/repo.git@main#egg=demo",
+            ],
+        )
+
+        # Compatibility with monkeypatched search()-only objects (no finditer)
+        real_pattern = core_loader.VALID_PIP_PACKAGES
+
+        class SearchOnlyPattern:
+            def search(self, text):
+                return real_pattern.search(text)
+
+        with patch.object(core_loader, "VALID_PIP_PACKAGES", SearchOnlyPattern()):
+            self.assertEqual(
+                core_loader.parse_pip_requirements("# Requires: alpha, beta\n# requires: gamma\n"),
+                ["alpha", "beta"],
+            )
+
+    async def test_install_requirements_skips_installed_bare_packages_and_honors_specs_and_force(self):
+        db = FakeDB()
+        allmodules = make_modules_registry(db)
+        loader_mod = make_real_loader_mod(allmodules, db)
+
+        installed = {"aiohttp", "pyyaml"}
+
+        def fake_distribution(name):
+            if name.lower() in installed:
+                return SimpleNamespace(name=name)
+            raise loader_module.importlib.metadata.PackageNotFoundError(name)
+
+        fake_proc = SimpleNamespace(
+            returncode=0,
+            communicate=AsyncMock(return_value=(b"", b"")),
+        )
+        spawn_mock = AsyncMock(return_value=fake_proc)
+
+        with (
+            patch.object(
+                loader_module.importlib.metadata,
+                "distribution",
+                side_effect=fake_distribution,
+            ),
+            patch.object(
+                loader_module.asyncio,
+                "create_subprocess_exec",
+                spawn_mock,
+            ),
+            patch.object(loader_module.utils, "ensure_child_watcher"),
+        ):
+            # 1. All bare packages already installed -> returns True without spawning pip
+            self.assertTrue(await loader_mod.install_requirements(["aiohttp", "PyYAML"]))
+            spawn_mock.assert_not_awaited()
+
+            # 2. Mix of installed bare + missing bare -> installs ONLY missing
+            self.assertTrue(
+                await loader_mod.install_requirements(["aiohttp", "missing-pkg"])
+            )
+            spawn_mock.assert_awaited_once()
+            cmd_args = spawn_mock.await_args.args
+            self.assertIn("missing-pkg", cmd_args)
+            self.assertNotIn("aiohttp", cmd_args)
+
+            # 3. Versioned specs, extras, URLs, markers ALWAYS invoke pip even if base installed
+            for spec in (
+                "aiohttp>=3.9",
+                "aiohttp[speedups]",
+                "git+https://example.com/aiohttp.git",
+                "aiohttp; sys_platform != 'win32'",
+            ):
+                spawn_mock.reset_mock()
+                self.assertTrue(await loader_mod.install_requirements([spec]))
+                spawn_mock.assert_awaited_once()
+                self.assertIn(spec, spawn_mock.await_args.args)
+
+            # 4. force=True bypasses metadata check even for installed bare package
+            spawn_mock.reset_mock()
+            self.assertTrue(
+                await loader_mod.install_requirements(["aiohttp"], force=True)
+            )
+            spawn_mock.assert_awaited_once()
+            self.assertIn("aiohttp", spawn_mock.await_args.args)
+
+    async def test_multi_package_undeclared_import_retry_and_repeat_or_cap_stop(self):
+        source = (
+            "from heroku import loader\n"
+            "class MultiDepMod(loader.Module):\n"
+            "    strings = {'name': 'MultiDep'}\n"
+        )
+
+        # 1. Installs 2 distinct undeclared packages sequentially, then loads cleanly
+        allmodules = make_modules_registry(FakeDB())
+        loader_mod = make_real_loader_mod(allmodules)
+        loader_mod.install_requirements = AsyncMock(return_value=True)
+        real_register = allmodules.register_module
+        attempts = 0
+
+        async def two_missing_register(spec, module_name, origin="<core>", **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ModuleNotFoundError("No module named 'first_pkg'", name="first_pkg")
+            if attempts == 2:
+                raise ModuleNotFoundError("No module named 'second_pkg'", name="second_pkg")
+            return await real_register(spec, module_name, origin, **kwargs)
+
+        allmodules.register_module = two_missing_register
+        ok = await loader_mod.load_module(source, None, save_fs=False)
+        self.assertTrue(ok)
+        for mod in allmodules.modules:
+            self.addCleanup(self._cleanup_module, mod)
+        self.assertEqual(
+            [
+                (call.args[0], call.kwargs)
+                for call in loader_mod.install_requirements.await_args_list
+            ],
+            [
+                (["first_pkg"], {"force": True}),
+                (["second_pkg"], {"force": True}),
+            ],
+        )
+
+        # 2. Repeated same package stops cleanly after 1 attempt and prompts restart
+        allmodules2 = make_modules_registry(FakeDB())
+        loader_mod2 = make_real_loader_mod(allmodules2)
+        loader_mod2.install_requirements = AsyncMock(return_value=True)
+        loader_mod2.inline = SimpleNamespace(init_complete=True, form=AsyncMock())
+        allmodules2.register_module = AsyncMock(
+            side_effect=ModuleNotFoundError("No module named 'stuck_pkg'", name="stuck_pkg")
+        )
+        msg = SimpleNamespace()
+        with patch.object(loader_module.utils, "answer", AsyncMock()):
+            ok2 = await loader_mod2.load_module(source, msg, save_fs=False)
+        self.assertFalse(ok2)
+        loader_mod2.install_requirements.assert_awaited_once_with(
+            ["stuck_pkg"], force=True
+        )
+        loader_mod2.inline.form.assert_awaited_once()
+
+        # 3. More than 5 distinct undeclared packages stops cleanly at the cap of 5
+        allmodules3 = make_modules_registry(FakeDB())
+        loader_mod3 = make_real_loader_mod(allmodules3)
+        loader_mod3.install_requirements = AsyncMock(return_value=True)
+        loader_mod3.inline = SimpleNamespace(init_complete=True, form=AsyncMock())
+        cap_idx = 0
+
+        async def six_missing_register(*args, **kwargs):
+            nonlocal cap_idx
+            cap_idx += 1
+            pkg = f"undeclared_{cap_idx}"
+            raise ModuleNotFoundError(f"No module named '{pkg}'", name=pkg)
+
+        allmodules3.register_module = six_missing_register
+        ok3 = await loader_mod3.load_module(source, None, save_fs=False)
+        self.assertFalse(ok3)
+        self.assertEqual(loader_mod3.install_requirements.await_count, 5)
+        self.assertEqual(
+            [call.args[0] for call in loader_mod3.install_requirements.await_args_list],
+            [[f"undeclared_{i}"] for i in range(1, 6)],
+        )
+
+        # 4. Backwards compat: did_requirements=True stops immediately with 0 installs
+        allmodules4 = make_modules_registry(FakeDB())
+        loader_mod4 = make_real_loader_mod(allmodules4)
+        loader_mod4.install_requirements = AsyncMock(return_value=True)
+        allmodules4.register_module = AsyncMock(
+            side_effect=ModuleNotFoundError("No module named 'any_pkg'", name="any_pkg")
+        )
+        ok4 = await loader_mod4.load_module(
+            source, None, did_requirements=True, save_fs=False
+        )
+        self.assertFalse(ok4)
+        loader_mod4.install_requirements.assert_not_awaited()
+
+    def test_parse_pip_requirements_ignores_docstrings_indented_comments_and_normalizes_pep508(self):
+        doc = (
+            '\ufeff# requires: pkg[a, b]  pkg2 >= 1.0, < 2.0  # inline "comment" кириллица\n'
+            "# Requires: pkg3 >= 1.0, != 1.5, pkg4, pkg5  # another comment\n"
+            "# requires: git+https://github.com/user/repo.git@main#egg=demo # dev branch\n"
+            '"""\n'
+            "# requires: fake_in_docstring\n"
+            '"""\n'
+            "TEMPLATE = '''\n"
+            "# requires: fake_in_template\n"
+            "'''\n"
+            "class Demo:\n"
+            "    # Requires: admin rights\n"
+            "    # requires: fake_indented\n"
+            "    pass\n"
+        )
+        self.assertEqual(
+            core_loader.parse_pip_requirements(doc),
+            [
+                "pkg[a,b]",
+                "pkg2>=1.0,<2.0",
+                "pkg3>=1.0,!=1.5",
+                "pkg4",
+                "pkg5",
+                "git+https://github.com/user/repo.git@main#egg=demo",
+            ],
+        )
+
+        # Malformed Python after header still extracts column-0 header requirements
+        malformed = "# requires: goodpkg # keep me\ndef broken(\n"
+        self.assertEqual(core_loader.parse_pip_requirements(malformed), ["goodpkg"])
+
+        # Unclosed docstring does NOT falsely parse `# requires:` inside the string
+        unclosed_doc = 'x = """\n# requires: trapped_in_unclosed_string\n'
+        self.assertEqual(core_loader.parse_pip_requirements(unclosed_doc), [])
+
+    async def test_bare_installed_requires_retries_once_with_force_true_on_import_error(self):
+        # 1. Bare `# requires: orjson` already installed: Pass 1 skips pip,
+        #    ImportError('cannot import name new_api from orjson') retries ONCE with force=True,
+        #    and succeeds when the forced upgrade fixes the import.
+        source_orjson = (
+            "# requires: orjson\n"
+            "from heroku import loader\n"
+            "class OrjsonUpgradeMod(loader.Module):\n"
+            "    strings = {'name': 'OrjsonUpgrade'}\n"
+        )
+        allmodules = make_modules_registry(FakeDB())
+        loader_mod = make_real_loader_mod(allmodules)
+        pip_calls = []
+
+        async def fake_spawn(*cmd, **kwargs):
+            pip_calls.append(cmd)
+            return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+        real_register = allmodules.register_module
+        reg_attempts = 0
+
+        async def upgrade_needed_register(spec, module_name, origin="<core>", **kwargs):
+            nonlocal reg_attempts
+            reg_attempts += 1
+            if reg_attempts == 1:
+                raise ImportError(
+                    "cannot import name 'new_api' from 'orjson'", name="orjson"
+                )
+            return await real_register(spec, module_name, origin, **kwargs)
+
+        allmodules.register_module = upgrade_needed_register
+        with (
+            patch.object(loader_module.asyncio, "create_subprocess_exec", side_effect=fake_spawn),
+            patch.object(loader_module.utils, "ensure_child_watcher"),
+        ):
+            ok = await loader_mod.load_module(source_orjson, None, save_fs=False)
+
+        self.assertTrue(ok)
+        for mod in allmodules.modules:
+            self.addCleanup(self._cleanup_module, mod)
+        # Exactly 1 pip invocation (the forced retry on ImportError; Pass 1 skipped pip!)
+        self.assertEqual(len(pip_calls), 1)
+        self.assertIn("orjson", pip_calls[0])
+
+        # 2. If forced retry STILL fails with ImportError -> stops cleanly (no infinite loop!)
+        allmodules2 = make_modules_registry(FakeDB())
+        loader_mod2 = make_real_loader_mod(allmodules2)
+        pip_calls2 = []
+
+        async def fake_spawn2(*cmd, **kwargs):
+            pip_calls2.append(cmd)
+            return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+        allmodules2.register_module = AsyncMock(
+            side_effect=ImportError(
+                "cannot import name 'never_exists' from 'orjson'", name="orjson"
+            )
+        )
+        with (
+            patch.object(loader_module.asyncio, "create_subprocess_exec", side_effect=fake_spawn2),
+            patch.object(loader_module.utils, "ensure_child_watcher"),
+        ):
+            ok2 = await loader_mod2.load_module(source_orjson, None, save_fs=False)
+
+        self.assertFalse(ok2)
+        self.assertEqual(len(pip_calls2), 1)
+
+        # 3. Aliased broken `# requires: opencv-python` (metadata present, `import cv2` fails):
+        #    retries ONCE with `["opencv-python"]` (force=True) instead of `pip install cv2`!
+        source_cv2 = (
+            "# requires: opencv-python\n"
+            "from heroku import loader\n"
+            "class Cv2Mod(loader.Module):\n"
+            "    strings = {'name': 'Cv2'}\n"
+        )
+        allmodules3 = make_modules_registry(FakeDB())
+        loader_mod3 = make_real_loader_mod(allmodules3)
+        pip_calls3 = []
+
+        async def fake_spawn3(*cmd, **kwargs):
+            pip_calls3.append(cmd)
+            return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+
+        real_register3 = allmodules3.register_module
+        cv2_attempts = 0
+
+        async def broken_cv2_register(spec, module_name, origin="<core>", **kwargs):
+            nonlocal cv2_attempts
+            cv2_attempts += 1
+            if cv2_attempts == 1:
+                raise ModuleNotFoundError("No module named 'cv2'", name="cv2")
+            return await real_register3(spec, module_name, origin, **kwargs)
+
+        allmodules3.register_module = broken_cv2_register
+        with (
+            patch.object(
+                loader_module.importlib.metadata,
+                "distribution",
+                return_value=SimpleNamespace(name="opencv-python"),
+            ),
+            patch.object(loader_module.asyncio, "create_subprocess_exec", side_effect=fake_spawn3),
+            patch.object(loader_module.utils, "ensure_child_watcher"),
+        ):
+            ok3 = await loader_mod3.load_module(source_cv2, None, save_fs=False)
+
+        self.assertTrue(ok3)
+        for mod in allmodules3.modules:
+            self.addCleanup(self._cleanup_module, mod)
+        self.assertEqual(len(pip_calls3), 1)
+        self.assertIn("opencv-python", pip_calls3[0])
+        self.assertNotIn("cv2", pip_calls3[0])
+
+    async def test_install_requirements_force_kwarg_compatibility_for_legacy_kwargs_and_mocks(self):
+        source = (
+            "from heroku import loader\n"
+            "class CompatDepMod(loader.Module):\n"
+            "    strings = {'name': 'CompatDep'}\n"
+        )
+
+        # 1. Legacy 1-arg override `async def custom_install(reqs):` must NOT crash with TypeError
+        seen_legacy = []
+
+        async def custom_install(reqs):
+            seen_legacy.append(reqs)
+            return True
+
+        allmodules1 = make_modules_registry(FakeDB())
+        loader_mod1 = make_real_loader_mod(allmodules1)
+        loader_mod1.install_requirements = custom_install
+        real_reg1 = allmodules1.register_module
+        n1 = 0
+
+        async def fail_once1(spec, module_name, origin="<core>", **kwargs):
+            nonlocal n1
+            n1 += 1
+            if n1 == 1:
+                raise ModuleNotFoundError("No module named 'legacy_pkg'", name="legacy_pkg")
+            return await real_reg1(spec, module_name, origin, **kwargs)
+
+        allmodules1.register_module = fail_once1
+        ok1 = await loader_mod1.load_module(source, None, save_fs=False)
+        self.assertTrue(ok1)
+        for mod in allmodules1.modules:
+            self.addCleanup(self._cleanup_module, mod)
+        self.assertEqual(seen_legacy, [["legacy_pkg"]])
+
+        # 2. **kwargs wrapper receives force=True
+        seen_kw = []
+
+        async def kw_install(reqs, **kwargs):
+            seen_kw.append((reqs, kwargs))
+            return True
+
+        allmodules2 = make_modules_registry(FakeDB())
+        loader_mod2 = make_real_loader_mod(allmodules2)
+        loader_mod2.install_requirements = kw_install
+        real_reg2 = allmodules2.register_module
+        n2 = 0
+
+        async def fail_once2(spec, module_name, origin="<core>", **kwargs):
+            nonlocal n2
+            n2 += 1
+            if n2 == 1:
+                raise ModuleNotFoundError("No module named 'kw_pkg'", name="kw_pkg")
+            return await real_reg2(spec, module_name, origin, **kwargs)
+
+        allmodules2.register_module = fail_once2
+        ok2 = await loader_mod2.load_module(source, None, save_fs=False)
+        self.assertTrue(ok2)
+        for mod in allmodules2.modules:
+            self.addCleanup(self._cleanup_module, mod)
+        self.assertEqual(seen_kw, [(["kw_pkg"], {"force": True})])
+
+        # 3. Bare AsyncMock() receives force=True
+        allmodules3 = make_modules_registry(FakeDB())
+        loader_mod3 = make_real_loader_mod(allmodules3)
+        loader_mod3.install_requirements = AsyncMock(return_value=True)
+        real_reg3 = allmodules3.register_module
+        n3 = 0
+
+        async def fail_once3(spec, module_name, origin="<core>", **kwargs):
+            nonlocal n3
+            n3 += 1
+            if n3 == 1:
+                raise ModuleNotFoundError("No module named 'mock_pkg'", name="mock_pkg")
+            return await real_reg3(spec, module_name, origin, **kwargs)
+
+        allmodules3.register_module = fail_once3
+        ok3 = await loader_mod3.load_module(source, None, save_fs=False)
+        self.assertTrue(ok3)
+        for mod in allmodules3.modules:
+            self.addCleanup(self._cleanup_module, mod)
+        loader_mod3.install_requirements.assert_awaited_once_with(
+            ["mock_pkg"], force=True
+        )
+
+        # 4. Direct helper checks for legacy 1-arg, **kwargs, real method, and bare AsyncMock
+        self.assertFalse(core_loader._callable_accepts_kwarg(custom_install, "force"))
+        self.assertFalse(
+            core_loader._callable_accepts_kwarg(
+                AsyncMock(side_effect=custom_install), "force"
+            )
+        )
+        self.assertTrue(core_loader._callable_accepts_kwarg(kw_install, "force"))
+        self.assertTrue(
+            core_loader._callable_accepts_kwarg(
+                AsyncMock(side_effect=kw_install), "force"
+            )
+        )
+        self.assertTrue(core_loader._callable_accepts_kwarg(AsyncMock(), "force"))
+        self.assertTrue(
+            core_loader._callable_accepts_kwarg(
+                make_real_loader_mod(make_modules_registry(FakeDB())).install_requirements,
+                "force",
+            )
+        )
+
+    async def test_import_lib_uses_parse_pip_requirements_for_comma_separated_specs(self):
+        lib_url = "https://example.com/demo_lib.py"
+        lib_mod_name = f"heroku.libraries.{lib_url.replace('%', '%%').replace('.', '%d')}"
+        self.addCleanup(sys.modules.pop, lib_mod_name, None)
+        lib_code = (
+            "# requires: foo, bar >= 1.0, < 2.0  # trailing comment\n"
+            "import _ratko_nonexistent_lib_dep\n"
+            "from heroku import loader\n"
+            "class DemoLib(loader.Library):\n"
+            "    developer = '@dev'\n"
+        )
+        mod = core_loader.Module()
+        mod.allmodules = make_modules_registry(FakeDB())
+        mod._client = mod.allmodules.client
+        mod._db = mod.allmodules._db
+
+        pip_cmds = []
+
+        async def fake_spawn(*cmd, **kwargs):
+            pip_cmds.append(cmd)
+            return SimpleNamespace(wait=AsyncMock(return_value=1))
+
+        with (
+            patch("heroku.types.fetch_text", return_value=lib_code),
+            patch("heroku.types.asyncio.create_subprocess_exec", side_effect=fake_spawn),
+            patch("heroku.utils.ensure_child_watcher"),
+        ):
+            with self.assertRaises(ModuleNotFoundError):
+                await mod.import_lib(lib_url)
+
+        self.assertEqual(len(pip_cmds), 1)
+        cmd = pip_cmds[0]
+        self.assertIn("foo", cmd)
+        self.assertNotIn("foo,", cmd)
+        self.assertIn("bar>=1.0,<2.0", cmd)
 
 
 if __name__ == "__main__":

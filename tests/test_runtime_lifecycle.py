@@ -26,6 +26,7 @@ import signal
 import sys
 import tempfile
 import time
+import tokenize
 import traceback
 import typing
 import unittest
@@ -105,8 +106,9 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         )
         self.namespace = {
             "asyncio": asyncio, "contextlib": contextlib, "copy": copy,
-            "importlib": importlib, "inspect": inspect, "sys": sys, "os": os,
-            "re": re, "Path": Path, "Module": Module, "logger": Mock(),
+            "importlib": importlib, "inspect": inspect, "io": io, "sys": sys, "os": os,
+            "re": re, "tokenize": tokenize, "typing": typing,
+            "Path": Path, "Module": Module, "logger": Mock(),
             "main": SimpleNamespace(_atomic_write_text=atomic_write_text),
             "utils": SimpleNamespace(iter_module_attrs=lambda obj: []),
             "save_module_config": Mock(),
@@ -117,6 +119,8 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
             "VALID_PIP_PACKAGES",
             "IMPORT_PIP_ALIASES",
             "INTERNAL_IMPORT_PACKAGES",
+            "_callable_accepts_kwarg",
+            "parse_pip_requirements",
             "resolve_missing_requirement",
         ):
             load_definition("heroku/loader.py", name, self.namespace)
@@ -392,6 +396,8 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
                 IMPORT_PIP_ALIASES=self.namespace["IMPORT_PIP_ALIASES"],
                 INTERNAL_IMPORT_PACKAGES=self.namespace["INTERNAL_IMPORT_PACKAGES"],
                 VALID_PIP_PACKAGES=self.namespace["VALID_PIP_PACKAGES"],
+                _callable_accepts_kwarg=self.namespace["_callable_accepts_kwarg"],
+                parse_pip_requirements=self.namespace["parse_pip_requirements"],
                 resolve_missing_requirement=self.namespace["resolve_missing_requirement"],
             ),
             "Message": type("Message", (), {}),
@@ -993,7 +999,7 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(ModuleNotFoundError):
             await self.registry.register_module(spec1, self.name)
-        install_reqs.assert_awaited_once_with(["somepkg"])
+        install_reqs.assert_awaited_once_with(["somepkg"], force=True)
         self.assertNotIn("Pillow", install_reqs.call_args.args[0])
 
         # 2. register_module (_exec_module) with invalid # requires: + PIL.DefinitelyMissingSubmodule:
@@ -1080,7 +1086,38 @@ class RegistryNamespaceTest(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(ModuleNotFoundError):
             await self.registry.register_module(spec_dedup, self.name)
-        install_reqs.assert_awaited_once_with(["pillow"])
+        install_reqs.assert_awaited_once_with(["pillow"], force=True)
+
+    async def test_shutdown_module_supports_sync_and_async_on_unload(self):
+        events = []
+        base_mod = self.namespace["Module"]
+
+        class SyncUnloadMod(base_mod):
+            strings = {"name": "SyncUnloadMod"}
+
+            def on_unload(self):
+                events.append("sync")
+
+        class AsyncUnloadMod(base_mod):
+            strings = {"name": "AsyncUnloadMod"}
+
+            async def on_unload(self):
+                events.append("async")
+
+        sync_mod = SyncUnloadMod()
+        async_mod = AsyncUnloadMod()
+        sync_mod.__origin__ = "<file>"
+        async_mod.__origin__ = "<file>"
+        self.registry.unregister_event_handlers = Mock()
+        self.registry.modules.extend([sync_mod, async_mod])
+        self.namespace["logger"].reset_mock()
+
+        await self.registry._shutdown_module(sync_mod, "unload")
+        await self.registry._shutdown_module(async_mod, "unload")
+
+        self.assertEqual(events, ["sync", "async"])
+        self.namespace["logger"].error.assert_not_called()
+        self.namespace["logger"].exception.assert_not_called()
 
 
 class InlineWaitTest(unittest.IsolatedAsyncioTestCase):

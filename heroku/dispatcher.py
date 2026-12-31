@@ -903,7 +903,6 @@ class CommandDispatcher:
         """Handle all incoming messages"""
         # See _handle_command: censor was a no-op on Telethon messages
         message = getattr(event, "message", event)
-        message = self._patch_message_emoji_methods(message)
 
         blacklist_chats = self._db.get_nocopy(main.__name__, "blacklist_chats", [])
         whitelist_chats = self._db.get_nocopy(main.__name__, "whitelist_chats", [])
@@ -951,6 +950,7 @@ class CommandDispatcher:
             # Avoid weird AttributeErrors in weird dochub modules by settings placeholder
             # of attributes
             if not prepared:
+                message = self._patch_message_emoji_methods(message)
                 for placeholder in ("text", "raw_text", "out"):
                     try:
                         if not hasattr(message, placeholder):

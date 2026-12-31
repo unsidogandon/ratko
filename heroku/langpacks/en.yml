@@ -845,3 +845,7 @@ command_conflicts:
   used: "This command has already been selected."
   unavailable: "<tg-emoji emoji-id=5870657884844462243>❌</tg-emoji> The command is no longer available."
   failed: "<tg-emoji emoji-id=5870931487146119264>❗</tg-emoji> Cannot show module selection. Check the inline bot."
+
+$main:
+  db_writes_blocked: "⚠️ <b>Database failed to load</b> (<code>{reason}</code>).\n\nWrites are currently <b>blocked</b> (fail-closed) to protect your existing data.{backup_line}\n\nRecover your database with <code>{prefix}restoredb</code> or <code>{prefix}restoreall</code>."
+  db_writes_blocked_backup: "\nCorrupt copy saved as <code>{backup}</code>."
