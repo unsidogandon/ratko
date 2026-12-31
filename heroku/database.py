@@ -38,6 +38,8 @@ from herokutl.tl.types import Channel, Message, PeerChannel, User
 
 from . import main, utils
 from ._internal import (
+    key_name_is_secret,
+    raw_json_may_contain_secrets,
     register_exit_flusher,
     register_secret_if_named,
     register_secrets,
@@ -1148,6 +1150,15 @@ class Database(dict):
                 saved_cells: dict[tuple[str, str], bytes] = {}
                 table_owners: set[str] = set()
                 saved_owners: set[str] = set()
+                key_is_secret = globals().get("key_name_is_secret")
+                raw_may_contain_secrets = globals().get("raw_json_may_contain_secrets")
+                secret_candidates: dict[str, dict[str, typing.Any]] | None = (
+                    {}
+                    if key_is_secret is not None and raw_may_contain_secrets is not None
+                    else None
+                )
+                owner_secret_cache: dict[str, bool] = {}
+                containers = (dict, list, tuple)
                 if has_owners_table:
                     for (owner,) in conn.execute("SELECT owner FROM owners").fetchall():
                         if not isinstance(owner, str):
@@ -1178,6 +1189,20 @@ class Database(dict):
                     parsed.setdefault(owner, {})[key] = decoded
                     saved_cells[(owner, key)] = self._cell_digest(raw_bytes)
                     saved_owners.add(owner)
+                    if secret_candidates is not None:
+                        owner_is_secret = owner_secret_cache.get(owner)
+                        if owner_is_secret is None:
+                            owner_is_secret = key_is_secret(owner)
+                            owner_secret_cache[owner] = owner_is_secret
+                        if (
+                            owner_is_secret
+                            or key_is_secret(key)
+                            or (
+                                isinstance(decoded, containers)
+                                and raw_may_contain_secrets(raw_bytes)
+                            )
+                        ):
+                            secret_candidates.setdefault(owner, {})[key] = decoded
             except (
                 sqlite3.Error,
                 orjson.JSONDecodeError,
@@ -1270,7 +1295,7 @@ class Database(dict):
             self._conn = conn
             self._wal_chmodded = True
             self._clear_write_block()
-            self._update_from_read(parsed)
+            self._update_from_read(parsed, secret_scan_data=secret_candidates)
             self._saved_cells = saved_cells
             self._saved_owners = saved_owners
             self._dirty_keys.clear()
@@ -1407,9 +1432,17 @@ class Database(dict):
         self._dirty_keys.clear()
         self._full_sync_needed = False
 
-    def _update_from_read(self, items: dict) -> None:
+    def _update_from_read(
+        self,
+        items: dict,
+        *,
+        secret_scan_data: dict | None = None,
+    ) -> None:
         """Update DB from persisted storage without write-protection checks."""
-        register_secrets(items)
+        if secret_scan_data is None:
+            register_secrets(items)
+        elif secret_scan_data:
+            register_secrets(secret_scan_data)
         super().update(items)
         self._last_saved_data = None
         self._full_sync_needed = True

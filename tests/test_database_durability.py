@@ -76,6 +76,28 @@ class FakeRedis:
         return FakePipeline(self)
 
 
+def _load_secret_helpers():
+    import base64
+    import html
+    from urllib.parse import quote
+
+    ns = {"base64": base64, "html": html, "quote": quote, "re": re}
+    for name in (
+        "_secrets",
+        "_secrets_sorted",
+        "_SECRET_NAMES_PATTERN",
+        "_secret_names",
+        "_SECRET_RAW_SUBSTRINGS",
+        "_JSON_ASCII_LETTER_ESCAPE_RE",
+        "key_name_is_secret",
+        "raw_json_may_contain_secrets",
+        "register_secret",
+        "register_secrets",
+    ):
+        load_definition("heroku/_internal.py", name, ns)
+    return ns
+
+
 def make_database_factory(extra_namespace=None):
     atomic_write_text = load_definition(
         "heroku/main.py",
@@ -87,6 +109,7 @@ def make_database_factory(extra_namespace=None):
         "run_sync",
         {"asyncio": asyncio, "functools": functools},
     )
+    secret_ns = _load_secret_helpers()
     logger = Mock()
     namespace = {
         "asyncio": asyncio,
@@ -110,6 +133,8 @@ def make_database_factory(extra_namespace=None):
             is_serializable=is_serializable,
             run_sync=run_sync,
         ),
+        "key_name_is_secret": secret_ns["key_name_is_secret"],
+        "raw_json_may_contain_secrets": secret_ns["raw_json_may_contain_secrets"],
         "register_exit_flusher": Mock(),
         "register_secrets": Mock(),
         "register_secret_if_named": Mock(),
@@ -1436,6 +1461,119 @@ class LocalDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("GhostMod", db)
         finally:
             db._conn.execute("ROLLBACK")
+
+    def test_sqlite_read_secret_prefilter_matches_full_tree_register_secrets(self):
+        # 1. Parity between SQLite pre-filtered scan and full-tree register_secrets(parsed)
+        prefilter_secrets_ns = _load_secret_helpers()
+        scan_calls = []
+
+        def spy_register_secrets(data):
+            scan_calls.append(data)
+            prefilter_secrets_ns["register_secrets"](data)
+
+        db_cls, _, _ = make_database_factory(
+            {
+                "key_name_is_secret": prefilter_secrets_ns["key_name_is_secret"],
+                "raw_json_may_contain_secrets": prefilter_secrets_ns[
+                    "raw_json_may_contain_secrets"
+                ],
+                "register_secrets": spy_register_secrets,
+            }
+        )
+        db_path = self.tmpdir / "config-301.db"
+        payload = {
+            "TokenVault": {
+                "plain_field": "owner-level-secret-1111",
+                "nested": ["owner-list-secret-2222"],
+            },
+            "NormalMod": {
+                "bot_token": "key-level-secret-3333",
+                "plain_scalar": "not-a-secret-4444",
+                "benign_blob": {
+                    "items": [{"id": i, "text": "hello\nмир"} for i in range(10)],
+                },
+                "deep_container": [
+                    {"metadata": {"API_KEY": "nested-container-secret-5555"}},
+                    {"extra": {"credentials": ["cred-user:cred-pass-6666"]}},
+                ],
+            },
+            "EmptyOwner": {},
+        }
+        db_cls.write_sqlite_snapshot(db_path, payload)
+
+        # Also insert raw JSON rows containing JSON unicode escapes directly into SQLite:
+        # - escaped secret key (\u0074oken -> "token") MUST be caught by pre-filter
+        # - benign control (\u000a) and Cyrillic (\u0430) escapes MUST be skipped
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "INSERT INTO kv (owner, key, value) VALUES (?, ?, ?)",
+                ("NormalMod", "escaped_payload_blob", rb'{"\u0074oken": "escaped-secret-7777"}'),
+            )
+            conn.execute(
+                "INSERT INTO kv (owner, key, value) VALUES (?, ?, ?)",
+                ("NormalMod", "escaped_benign_blob", rb'{"text": "a\u000ab\u0430"}'),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        db = db_cls(SimpleNamespace(tg_id=301))
+        db._db_file = db_path
+        self.addCleanup(db.close)
+        db.read()
+
+        self.assertEqual(len(scan_calls), 1)
+        # Benign containers & plain scalars must have been filtered out before scanning
+        self.assertNotIn("benign_blob", scan_calls[0].get("NormalMod", {}))
+        self.assertNotIn("plain_scalar", scan_calls[0].get("NormalMod", {}))
+        self.assertNotIn("escaped_benign_blob", scan_calls[0].get("NormalMod", {}))
+        self.assertIn("escaped_payload_blob", scan_calls[0].get("NormalMod", {}))
+
+        full_secrets_ns = _load_secret_helpers()
+        full_secrets_ns["register_secrets"](dict(db))
+        self.assertEqual(prefilter_secrets_ns["_secrets"], full_secrets_ns["_secrets"])
+        for expected_secret in (
+            "owner-level-secret-1111",
+            "owner-list-secret-2222",
+            "key-level-secret-3333",
+            "nested-container-secret-5555",
+            "cred-user:cred-pass-6666",
+            "escaped-secret-7777",
+        ):
+            self.assertIn(expected_secret, prefilter_secrets_ns["_secrets"])
+        self.assertNotIn("not-a-secret-4444", prefilter_secrets_ns["_secrets"])
+
+        # 2. Clean DB with zero secret candidates skips register_secrets() completely
+        clean_spy = Mock()
+        clean_cls, _, _ = make_database_factory({"register_secrets": clean_spy})
+        clean_path = self.tmpdir / "config-302.db"
+        clean_cls.write_sqlite_snapshot(
+            clean_path,
+            {"BenignMod": {"count": 1, "items": [{"a": 1, "b": "plain"}]}},
+        )
+        clean_db = clean_cls(SimpleNamespace(tg_id=302))
+        clean_db._db_file = clean_path
+        self.addCleanup(clean_db.close)
+        clean_db.read()
+        clean_spy.assert_not_called()
+
+        # Direct _update_from_read(parsed) without secret_scan_data still scans full tree
+        clean_db._update_from_read({"BenignMod": {"count": 2}})
+        clean_spy.assert_called_once_with({"BenignMod": {"count": 2}})
+
+        # 3. Graceful fallback when pre-filter helpers are absent from namespace
+        fallback_spy = Mock()
+        fallback_cls, fallback_ns, _ = make_database_factory({"register_secrets": fallback_spy})
+        fallback_ns.pop("key_name_is_secret", None)
+        fallback_ns.pop("raw_json_may_contain_secrets", None)
+        fallback_db = fallback_cls(SimpleNamespace(tg_id=302))
+        fallback_db._db_file = clean_path
+        self.addCleanup(fallback_db.close)
+        fallback_db.read()
+        fallback_spy.assert_called_once_with(
+            {"BenignMod": {"count": 1, "items": [{"a": 1, "b": "plain"}]}}
+        )
 
 
 class RedisDatabaseDurabilityTest(unittest.IsolatedAsyncioTestCase):

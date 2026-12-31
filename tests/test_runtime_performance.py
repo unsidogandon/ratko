@@ -820,6 +820,7 @@ class RedactPipelineTest(unittest.TestCase):
         for name in (
             "_secrets",
             "_secrets_sorted",
+            "_SECRET_NAMES_PATTERN",
             "_secret_names",
             "_PRIVATE_KEY_RE",
             "_BOT_LIKE_TOKEN_RE",
@@ -2337,7 +2338,12 @@ class RegisterSecretsIterativeTest(unittest.TestCase):
         for name in (
             "_secrets",
             "_secrets_sorted",
+            "_SECRET_NAMES_PATTERN",
             "_secret_names",
+            "_SECRET_RAW_SUBSTRINGS",
+            "_JSON_ASCII_LETTER_ESCAPE_RE",
+            "key_name_is_secret",
+            "raw_json_may_contain_secrets",
             "_PRIVATE_KEY_RE",
             "_BOT_LIKE_TOKEN_RE",
             "_API_TOKEN_RE",
@@ -2403,10 +2409,97 @@ class RegisterSecretsIterativeTest(unittest.TestCase):
         self.assertEqual(redact("leak tuple-secret-value-222"), "leak [REDACTED]")
         self.assertEqual(redact("leak nested-cycle-secret-999"), "leak [REDACTED]")
 
+    def test_raw_json_may_contain_secrets_matches_ascii_and_letter_escapes_only(self):
+        prefilter = self.namespace["raw_json_may_contain_secrets"]
+        key_is_secret = self.namespace["key_name_is_secret"]
+
+        # Every concrete branch of _SECRET_NAMES_PATTERN must match both helpers case-insensitively
+        secret_samples = (
+            "token",
+            "MyToken",
+            "password",
+            "PASSWD",
+            "secret",
+            "api_hash",
+            "apiHash",
+            "api_key",
+            "ApiKey",
+            "auth_key",
+            "AUTHKEY",
+            "string_session",
+            "StringSession",
+            "session_string",
+            "SessionString",
+            "private_key",
+            "privateKey",
+            "basic_auth",
+            "redis_uri",
+            "redis_url",
+            "database_url",
+            "db_uri",
+            "credentials",
+        )
+        for sample in secret_samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(key_is_secret(sample))
+                self.assertTrue(prefilter(f'{{"{sample}": "value"}}'.encode("utf-8")))
+                self.assertTrue(prefilter(f'{{"{sample.upper()}": "value"}}'.encode("utf-8")))
+
+        # JSON \u00XX escapes for ASCII letters / underscore / hyphen must pass pre-filter
+        for escaped in (
+            rb'{"\u0074oken": "secret-val-123"}',  # \u0074 -> 't'
+            rb'{"\u0054OKEN": "secret-val-123"}',  # \u0054 -> 'T'
+            rb'{"api\u005fkey": "secret-val-123"}',  # \u005f -> '_'
+            rb'{"x\u002dy": "val"}',  # \u002d -> '-'
+            rb'{"\u0041": "val"}',  # \u0041 -> 'A'
+            rb'{"\u007a": "val"}',  # \u007a -> 'z'
+            rb'{"\u000a\u0074oken": "val"}',  # control escape followed by letter escape
+        ):
+            with self.subTest(escaped=escaped):
+                self.assertTrue(prefilter(escaped))
+
+        # Non-secret JSON, control escapes (\u0000-\u001f), and non-ASCII escapes (\u04xx) skip
+        for benign in (
+            rb'{"items": [1, 2, 3], "name": "normal", "flag": true}',
+            rb'{"text": "line1\u000aline2", "nul": "\u0000", "ctrl": "\u001f"}',
+            rb'{"cyrillic": "\u0430\u0431\u0432", "emoji": "\ud83d\ude80"}',
+            b'{"empty": {}}',
+        ):
+            with self.subTest(benign=benign):
+                self.assertFalse(prefilter(benign))
+
+    def test_register_secrets_key_cache_and_ascii_parity(self):
+        # Repeated keys across many dicts exercise key_cache for both secret and non-secret keys
+        rows = [
+            {
+                "plain": f"plain-value-{i}",
+                "count": i,
+                "nested": [
+                    {"api_key": f"secret-key-value-{i}"},
+                    {"normal": ["a", "b", ("c", {"PASSWD": f"pass-value-{i}"})]},
+                ],
+            }
+            for i in range(20)
+        ]
+        payload = {
+            "NormalOwner": {"items": rows, "api_\u212aey": "kelvin-not-ascii-secret"},
+            "SecretOwner": {"plain_child": "owner-secret-value-999"},
+        }
+        self.namespace["register_secrets"](payload)
+        secrets = self.namespace["_secrets"]
+        self.assertIn("secret-key-value-0", secrets)
+        self.assertIn("secret-key-value-19", secrets)
+        self.assertIn("pass-value-0", secrets)
+        self.assertIn("pass-value-19", secrets)
+        self.assertIn("owner-secret-value-999", secrets)
+        self.assertNotIn("plain-value-0", secrets)
+        self.assertNotIn("kelvin-not-ascii-secret", secrets)
+
 
 class LazyCoreImportsTest(unittest.TestCase):
     def test_lazy_modules_have_no_eager_heavy_top_level_imports(self):
         forbidden = {
+            "heroku/version.py": {"git"},
             "heroku/utils/git.py": {"git"},
             "heroku/validators.py": {"emoji", "grapheme"},
             "heroku/utils/entity.py": {"emoji", "requests"},
@@ -2431,6 +2524,86 @@ class LazyCoreImportsTest(unittest.TestCase):
                 f"{rel_path} eagerly imports {top_level_imports & blocked}",
             )
 
+    def test_version_read_git_branch_and_lazy_git_getattr(self):
+        ns = {"Path": Path, "__name__": "heroku.version", "NO_GIT": False}
+        load_definition("heroku/version.py", "DEFAULT_BRANCH", ns)
+        read_branch = load_definition("heroku/version.py", "_read_git_branch", ns)
+        getattr_fn = load_definition("heroku/version.py", "__getattr__", ns)
+
+        with tempfile.TemporaryDirectory(prefix="ratko-git-branch-") as tmp:
+            root = Path(tmp)
+
+            # Missing .git -> DEFAULT_BRANCH
+            self.assertEqual(read_branch(root / "no-git"), "main")
+
+            # Normal .git/HEAD on main
+            repo_main = root / "repo-main"
+            (repo_main / ".git").mkdir(parents=True)
+            (repo_main / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            self.assertEqual(read_branch(repo_main), "main")
+
+            # Branch name containing a slash
+            (repo_main / ".git" / "HEAD").write_text("ref: refs/heads/feat/test\n", encoding="utf-8")
+            self.assertEqual(read_branch(repo_main), "feat/test")
+
+            # Detached HEAD SHA -> DEFAULT_BRANCH
+            (repo_main / ".git" / "HEAD").write_text(
+                "0123456789abcdef0123456789abcdef01234567\n", encoding="utf-8"
+            )
+            self.assertEqual(read_branch(repo_main), "main")
+
+            # Empty ref -> DEFAULT_BRANCH
+            (repo_main / ".git" / "HEAD").write_text("ref: refs/heads/   \n", encoding="utf-8")
+            self.assertEqual(read_branch(repo_main), "main")
+
+            # Git worktree .git file with relative gitdir
+            worktree_dir = root / "real-git-dir" / "worktrees" / "wt1"
+            worktree_dir.mkdir(parents=True)
+            (worktree_dir / "HEAD").write_text("ref: refs/heads/worktree/rel\n", encoding="utf-8")
+            wt_rel = root / "wt-rel"
+            wt_rel.mkdir()
+            (wt_rel / ".git").write_text(
+                "gitdir: ../real-git-dir/worktrees/wt1\n", encoding="utf-8"
+            )
+            self.assertEqual(read_branch(wt_rel), "worktree/rel")
+
+            # Git worktree .git file with absolute gitdir
+            (worktree_dir / "HEAD").write_text("ref: refs/heads/worktree/abs\n", encoding="utf-8")
+            wt_abs = root / "wt-abs"
+            wt_abs.mkdir()
+            (wt_abs / ".git").write_text(f"gitdir: {worktree_dir}\n", encoding="utf-8")
+            self.assertEqual(read_branch(wt_abs), "worktree/abs")
+
+            # Malformed .git file -> DEFAULT_BRANCH
+            bad_wt = root / "bad-wt"
+            bad_wt.mkdir()
+            (bad_wt / ".git").write_text("not-a-gitdir\n", encoding="utf-8")
+            self.assertEqual(read_branch(bad_wt), "main")
+
+            # Corrupt .git file containing embedded NUL byte -> DEFAULT_BRANCH (no ValueError)
+            nul_wt = root / "nul-wt"
+            nul_wt.mkdir()
+            (nul_wt / ".git").write_bytes(b"gitdir: foo\x00bar\n")
+            self.assertEqual(read_branch(nul_wt), "main")
+
+            # Arbitrary whitespace after ref:
+            (repo_main / ".git" / "HEAD").write_text("ref:   refs/heads/develop\n", encoding="utf-8")
+            self.assertEqual(read_branch(repo_main), "develop")
+
+        # Lazy __getattr__("git"): returns None when NO_GIT=True without importing git
+        ns["NO_GIT"] = True
+        self.assertIsNone(getattr_fn("git"))
+
+        # Lazy __getattr__("git"): imports and caches git when NO_GIT=False
+        fake_git = SimpleNamespace(Repo=object)
+        ns["NO_GIT"] = False
+        with patch.dict(sys.modules, {"git": fake_git}):
+            self.assertIs(getattr_fn("git"), fake_git)
+            self.assertIs(ns["git"], fake_git)
+
+        with self.assertRaises(AttributeError):
+            getattr_fn("DOES_NOT_EXIST")
+
     def test_validators_allowed_emojis_getattr_and_remove_emoji_lazy(self):
         ns = {}
         load_definition("heroku/validators.py", "_ALLOWED_EMOJIS", ns)
@@ -2454,11 +2627,15 @@ class LazyCoreImportsTest(unittest.TestCase):
 
     def test_subprocess_import_does_not_eagerly_load_lazy_dependencies(self):
         env = os.environ.copy()
-        env["RATKO_NO_GIT"] = "1"
+        env.pop("RATKO_NO_GIT", None)
+        env.pop("HEROKU_NO_GIT", None)
         env["PYTHONPATH"] = str(ROOT)
         code = (
             "import sys\n"
             "sys.argv = [sys.argv[0]]\n"
+            "import heroku.version\n"
+            "assert 'git' not in sys.modules, 'heroku.version eagerly imported git'\n"
+            "assert isinstance(heroku.version.branch, str) and heroku.version.branch\n"
             "import heroku.main\n"
             "import heroku.utils.git\n"
             "import heroku.validators\n"
@@ -2471,6 +2648,9 @@ class LazyCoreImportsTest(unittest.TestCase):
             "assert not loaded, f'Eagerly imported: {loaded}'\n"
             "assert '🚀' in heroku.validators.ALLOWED_EMOJIS\n"
             "assert 'emoji' in sys.modules\n"
+            "if not heroku.version.NO_GIT:\n"
+            "    assert heroku.version.git is not None\n"
+            "    assert 'git' in sys.modules\n"
         )
         res = subprocess.run(
             [sys.executable, "-c", code],
