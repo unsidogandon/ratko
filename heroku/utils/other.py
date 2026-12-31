@@ -277,8 +277,15 @@ def atexit(
 
 
 def _copy_tl(o, **kwargs):
-    d = o.to_dict()
-    del d["_"]
+    from .rich import _raw_wire_context
+
+    with _raw_wire_context(o):
+        raw = o.to_dict()
+        d = {
+            key: getattr(o, key, val)
+            for key, val in raw.items()
+            if key != "_"
+        }
     d.update(kwargs)
     return o.__class__(**d)
 

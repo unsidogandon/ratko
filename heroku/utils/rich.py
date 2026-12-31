@@ -1,5 +1,55 @@
 import base64
+import contextlib
+import copy
 import html
+import threading
+
+_RAW_WIRE_LOCAL = threading.local()
+
+
+def _raw_wire_state() -> tuple[dict[int, int], dict[int, int]]:
+    counts = getattr(_RAW_WIRE_LOCAL, "counts", None)
+    if counts is None:
+        counts = {}
+        _RAW_WIRE_LOCAL.counts = counts
+    empty_fallback = getattr(_RAW_WIRE_LOCAL, "empty_fallback", None)
+    if empty_fallback is None:
+        empty_fallback = {}
+        _RAW_WIRE_LOCAL.empty_fallback = empty_fallback
+    return counts, empty_fallback
+
+
+@contextlib.contextmanager
+def _raw_wire_context(obj, *, fallback_empty_message: bool = False):
+    counts, empty_fallback = _raw_wire_state()
+    obj_id = id(obj)
+    counts[obj_id] = counts.get(obj_id, 0) + 1
+    if fallback_empty_message:
+        empty_fallback[obj_id] = empty_fallback.get(obj_id, 0) + 1
+    try:
+        yield
+    finally:
+        remaining = counts.get(obj_id, 1) - 1
+        if remaining > 0:
+            counts[obj_id] = remaining
+        else:
+            counts.pop(obj_id, None)
+        if fallback_empty_message:
+            fb_remaining = empty_fallback.get(obj_id, 1) - 1
+            if fb_remaining > 0:
+                empty_fallback[obj_id] = fb_remaining
+            else:
+                empty_fallback.pop(obj_id, None)
+
+
+def _is_raw_wire(obj) -> bool:
+    counts = getattr(_RAW_WIRE_LOCAL, "counts", None)
+    return bool(counts and counts.get(id(obj)))
+
+
+def _use_empty_message_fallback(obj) -> bool:
+    empty_fallback = getattr(_RAW_WIRE_LOCAL, "empty_fallback", None)
+    return bool(empty_fallback and empty_fallback.get(id(obj)))
 
 
 def _escape(value) -> str:
@@ -8,6 +58,38 @@ def _escape(value) -> str:
 
 def _attribute(value) -> str:
     return html.escape(str(value), quote=True)
+
+
+def _plain_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+
+    name = type(value).__name__
+    if name == "TextEmpty":
+        return ""
+    if name in {"TextPlain", "TextWithEntities"}:
+        text = getattr(value, "text", "")
+        return "" if text is None else str(text)
+    if name == "TextConcat":
+        return "".join(_plain_text(item) for item in getattr(value, "texts", ()))
+    if name == "TextCustomEmoji":
+        alt = getattr(value, "alt", "")
+        return "" if alt is None else str(alt)
+    if name == "TextMath":
+        source = getattr(value, "source", "")
+        return "" if source is None else str(source)
+    if name == "TextImage":
+        return ""
+
+    nested = getattr(value, "text", None)
+    if nested is not None:
+        return _plain_text(nested)
+    source = getattr(value, "source", None)
+    if source is not None:
+        return str(source)
+    return ""
 
 
 def _text(value) -> str:
@@ -20,11 +102,13 @@ def _text(value) -> str:
     if name == "TextEmpty":
         return ""
     if name == "TextPlain":
-        return _escape(getattr(value, "text", "")).replace("\n", "<br>")
+        text = getattr(value, "text", "")
+        return _escape("" if text is None else text).replace("\n", "<br>")
     if name == "TextConcat":
         return "".join(_text(item) for item in getattr(value, "texts", []))
     if name == "TextWithEntities":
-        return _escape(getattr(value, "text", ""))
+        text = getattr(value, "text", "")
+        return _escape("" if text is None else text)
 
     tags = {
         "TextBold": ("<b>", "</b>"),
@@ -42,28 +126,45 @@ def _text(value) -> str:
         return start + _text(getattr(value, "text", None)) + end
 
     if name in {"TextUrl", "TextAutoUrl"}:
-        url = getattr(value, "url", None) or getattr(value, "text", "")
+        raw_url = getattr(value, "url", None)
+        url = str(raw_url) if raw_url else _plain_text(getattr(value, "text", None))
         return f'<a href="{_attribute(url)}">{_text(getattr(value, "text", None))}</a>'
     if name in {"TextEmail", "TextAutoEmail"}:
-        email = getattr(value, "email", None) or getattr(value, "text", "")
-        return f'<a href="mailto:{_attribute(email)}">{_text(getattr(value, "text", None))}</a>'
+        raw_email = getattr(value, "email", None)
+        email = str(raw_email) if raw_email else _plain_text(getattr(value, "text", None))
+        href = email if email.lower().startswith("mailto:") else f"mailto:{email}"
+        return f'<a href="{_attribute(href)}">{_text(getattr(value, "text", None))}</a>'
     if name in {"TextPhone", "TextAutoPhone"}:
-        phone = getattr(value, "phone", None) or getattr(value, "text", "")
-        return f'<a href="tel:{_attribute(phone)}">{_text(getattr(value, "text", None))}</a>'
+        raw_phone = getattr(value, "phone", None)
+        phone = str(raw_phone) if raw_phone else _plain_text(getattr(value, "text", None))
+        href = phone if phone.lower().startswith("tel:") else f"tel:{phone}"
+        return f'<a href="{_attribute(href)}">{_text(getattr(value, "text", None))}</a>'
     if name == "TextMentionName":
-        return f'<a href="tg://user?id={_attribute(getattr(value, "user_id", ""))}">{_text(value.text)}</a>'
+        user_id = getattr(value, "user_id", "")
+        return (
+            f'<a href="tg://user?id={_attribute("" if user_id is None else user_id)}">'
+            f'{_text(getattr(value, "text", None))}</a>'
+        )
     if name == "TextMention":
         return _text(getattr(value, "text", None))
-    if name in {"TextHashtag", "TextCashtag", "TextBotCommand", "TextBankCard"}:
+    if name in {"TextHashtag", "TextCashtag", "TextBotCommand", "TextBankCard", "TextTonAddress"}:
         return _text(getattr(value, "text", None))
     if name == "TextCustomEmoji":
-        return f'<tg-emoji emoji-id={_attribute(getattr(value, "document_id", ""))}>{_escape(getattr(value, "alt", ""))}</tg-emoji>'
+        document_id = getattr(value, "document_id", "")
+        alt = getattr(value, "alt", "")
+        return (
+            f'<tg-emoji emoji-id={_attribute("" if document_id is None else document_id)}>'
+            f'{_escape("" if alt is None else alt)}</tg-emoji>'
+        )
     if name == "TextImage":
-        return f'<i>[image:{_attribute(getattr(value, "document_id", ""))}]</i>'
+        document_id = getattr(value, "document_id", "")
+        return f'<i>[image:{_attribute("" if document_id is None else document_id)}]</i>'
     if name == "TextMath":
-        return f"<tg-math-block>{_escape(getattr(value, 'source', ''))}</tg-math-block>"
+        source = getattr(value, "source", "")
+        return f"<tg-math-block>{_escape('' if source is None else source)}</tg-math-block>"
     if name == "TextDate":
-        attributes = [f'date="{_attribute(getattr(value, "date", ""))}"']
+        date_value = getattr(value, "date", None)
+        attributes = [f'date="{_attribute("" if date_value is None else date_value)}"']
         for field, tag in (
             ("relative", "relative"),
             ("short_time", "short-time"),
@@ -76,7 +177,8 @@ def _text(value) -> str:
                 attributes.append(tag)
         return f'<date {" ".join(attributes)}>{_text(getattr(value, "text", None))}</date>'
     if name == "TextAnchor":
-        return f'<a name="{_attribute(getattr(value, "name", ""))}">{_text(getattr(value, "text", None))}</a>'
+        anchor_name = getattr(value, "name", "")
+        return f'<a name="{_attribute("" if anchor_name is None else anchor_name)}">{_text(getattr(value, "text", None))}</a>'
     if name == "TextDiff":
         return _text(getattr(value, "text", None))
     if name == "TextButton":
@@ -85,17 +187,20 @@ def _text(value) -> str:
     nested = getattr(value, "text", None)
     if nested is not None:
         return _text(nested)
-    return _escape(getattr(value, "source", ""))
+    source = getattr(value, "source", "")
+    return _escape("" if source is None else source)
 
 
 def _caption(value) -> str:
     if value is None:
         return ""
-    text = _text(getattr(value, "text", None))
-    credit = _text(getattr(value, "credit", None))
-    if credit:
-        return f"{text}<cite>{credit}</cite>" if text else f"<cite>{credit}</cite>"
-    return text
+    if type(value).__name__ == "PageCaption" or hasattr(value, "credit"):
+        text = _text(getattr(value, "text", None))
+        credit = _text(getattr(value, "credit", None))
+        if credit:
+            return f"{text}<cite>{credit}</cite>" if text else f"<cite>{credit}</cite>"
+        return text
+    return _text(value)
 
 
 def _media(name: str, value) -> str:
@@ -114,9 +219,15 @@ def _list_item(value) -> str:
     if getattr(value, "checkbox", False):
         text = ("[x] " if getattr(value, "checked", False) else "[ ] ") + text
     attributes = []
-    if name == "PageListOrderedItemBlocks" or name == "PageListOrderedItemText":
-        if getattr(value, "num", None) is not None:
-            attributes.append(f' value="{_attribute(value.num)}"')
+    if name in {"PageListOrderedItemBlocks", "PageListOrderedItemText"}:
+        item_value = getattr(value, "value", None)
+        if item_value is None:
+            item_value = getattr(value, "num", None)
+        if item_value is not None:
+            attributes.append(f' value="{_attribute(item_value)}"')
+        item_type = getattr(value, "type", None)
+        if item_type:
+            attributes.append(f' type="{_attribute(item_type)}"')
     return f"<li{''.join(attributes)}>{text}</li>"
 
 
@@ -154,10 +265,21 @@ def _button(value) -> str:
         attributes = ["type=\"web_app\"", f"url=\"{_attribute(getattr(button_type, 'url', ''))}\""]
     elif type_name == "InlineButtonTypeCopy":
         attributes = ["type=\"copy_text\"", f"text=\"{_attribute(getattr(button_type, 'copy_text', ''))}\""]
-    elif type_name == "InlineButtonTypeUrlAuth":
+    elif type_name in {"InlineButtonTypeUrlAuth", "InputInlineButtonTypeUrlAuth"}:
         attributes = ["type=\"login_url\"", f"url=\"{_attribute(getattr(button_type, 'url', ''))}\""]
     elif type_name == "InlineButtonTypeUserProfile":
-        attributes = ["type=\"url\"", f"url=\"tg://user?id={_attribute(getattr(button_type, 'user_id', ''))}\""]
+        user_id = getattr(button_type, "user_id", None)
+        attributes = [
+            'type="url"',
+            f'url="tg://user?id={_attribute("" if user_id is None else user_id)}"',
+        ]
+    elif type_name == "InputInlineButtonTypeUserProfile":
+        user = getattr(button_type, "user_id", None)
+        user_id = user if isinstance(user, int) else getattr(user, "user_id", None)
+        if user_id is not None:
+            attributes = ['type="url"', f'url="tg://user?id={_attribute(user_id)}"']
+        else:
+            attributes = ['type="disabled"']
     else:
         attributes = ["type=\"disabled\""]
     style = getattr(getattr(value, "style", None), "__dict__", {})
@@ -204,10 +326,11 @@ def _block(value) -> str:
         return f"<blockquote>{text}{f'<cite>{caption}</cite>' if caption else ''}</blockquote>"
     if name == "PageBlockBlockquoteBlocks":
         blocks = "".join(_block(item) for item in getattr(value, "blocks", []))
-        return f"<blockquote>{blocks}{_caption(getattr(value, 'caption', None))}</blockquote>"
+        caption = _caption(getattr(value, "caption", None))
+        return f"<blockquote>{blocks}{f'<cite>{caption}</cite>' if caption else ''}</blockquote>"
     if name in {"PageBlockPhoto", "PageBlockVideo", "PageBlockAudio", "PageBlockDocument"}:
         return _media(name.removeprefix("PageBlock").lower(), value)
-    if name == "PageBlockMap":
+    if name in {"PageBlockMap", "InputPageBlockMap"}:
         return _caption(getattr(value, "caption", None))
     if name == "PageBlockButtonRow":
         buttons = "".join(_button(item) for item in getattr(value, "buttons", []))
@@ -236,14 +359,21 @@ def _block(value) -> str:
     if name == "PageBlockDetails":
         title = _text(getattr(value, "title", None))
         blocks = "".join(_block(item) for item in getattr(value, "blocks", []))
-        return f"<details><summary>{title}</summary>{blocks}</details>"
+        open_attr = " open" if getattr(value, "open", False) else ""
+        return f"<details{open_attr}><summary>{title}</summary>{blocks}</details>"
     if name == "PageBlockMath":
-        return f"<tg-math-block>{_escape(getattr(value, 'source', ''))}</tg-math-block>"
+        source = getattr(value, "source", "")
+        return f"<tg-math-block>{_escape('' if source is None else source)}</tg-math-block>"
     if name == "PageBlockThinking":
         return f"<tg-thinking>{text}</tg-thinking>"
     if name == "PageBlockEmbed":
         url = getattr(value, "url", None)
-        return f'<a href="{_attribute(url)}">{_escape(getattr(value, "html", "") or url or "[embed]")}</a>' if url else _escape(getattr(value, "html", "[embed]"))
+        html_content = getattr(value, "html", None)
+        if url:
+            body = f'<a href="{_attribute(url)}">{_escape(html_content or url)}</a>'
+        else:
+            body = _escape(html_content or "[embed]")
+        return body + _caption(getattr(value, "caption", None))
     if name == "PageBlockEmbedPost":
         return "".join(_block(item) for item in getattr(value, "blocks", [])) + _caption(getattr(value, "caption", None))
     if name == "PageBlockRelatedArticles":
@@ -268,7 +398,133 @@ def rich_message_to_html(rich_message) -> str:
     )
 
 
+def rich_output_block_to_input(block):
+    from herokutl.tl.types import (
+        InputGeoPoint,
+        InputGeoPointEmpty,
+        InputPageBlockMap,
+    )
+
+    block = copy.deepcopy(block)
+    if type(block).__name__ == "PageBlockMap":
+        geo = block.geo
+        if type(geo).__name__ == "GeoPoint":
+            geo = InputGeoPoint(
+                lat=geo.lat,
+                long=geo.long,
+                accuracy_radius=geo.accuracy_radius,
+            )
+        else:
+            geo = InputGeoPointEmpty()
+        return InputPageBlockMap(
+            geo=geo,
+            zoom=block.zoom,
+            w=block.w,
+            h=block.h,
+            caption=block.caption,
+        )
+
+    for field in ("blocks", "items"):
+        value = getattr(block, field, None)
+        if isinstance(value, list):
+            setattr(
+                block,
+                field,
+                [rich_output_block_to_input(item) for item in value],
+            )
+    return block
+
+
+def rich_output_to_input(rich_message):
+    if type(rich_message).__name__ != "RichMessage":
+        return rich_message
+
+    from herokutl import utils as tl_utils
+    from herokutl.tl.types import InputRichMessage
+
+    photos = [
+        tl_utils.get_input_photo(photo)
+        for photo in getattr(rich_message, "photos", [])
+    ]
+    documents = [
+        tl_utils.get_input_document(document)
+        for document in getattr(rich_message, "documents", [])
+    ]
+    return InputRichMessage(
+        blocks=[
+            rich_output_block_to_input(block)
+            for block in getattr(rich_message, "blocks", [])
+        ],
+        rtl=getattr(rich_message, "rtl", None),
+        photos=photos,
+        documents=documents,
+    )
+
+
+async def build_short_sent_message(
+    client,
+    request,
+    result,
+    input_entity,
+    *,
+    rich_message=None,
+):
+    from herokutl.tl import types
+
+    reply_to = request.reply_to
+    if isinstance(reply_to, types.InputReplyToMessage):
+        quote_text = getattr(reply_to, "quote_text", None)
+        quote_rich = getattr(reply_to, "quote_rich", None)
+        reply_to_peer_id = getattr(reply_to, "reply_to_peer_id", None)
+        reply_to = types.MessageReplyHeader(
+            reply_to_msg_id=reply_to.reply_to_msg_id,
+            reply_to_peer_id=(
+                await client._get_peer(reply_to_peer_id)
+                if reply_to_peer_id is not None
+                else None
+            ),
+            reply_to_top_id=reply_to.top_msg_id,
+            forum_topic=reply_to.top_msg_id is not None,
+            quote=bool(quote_text or quote_rich),
+            quote_text=quote_text,
+            quote_entities=reply_to.quote_entities,
+            quote_offset=reply_to.quote_offset,
+            todo_item_id=reply_to.todo_item_id,
+            poll_option=reply_to.poll_option,
+            quote_rich=quote_rich,
+        )
+    elif isinstance(reply_to, types.InputReplyToStory):
+        reply_to = types.MessageReplyStoryHeader(
+            peer=await client._get_peer(reply_to.peer),
+            story_id=reply_to.story_id,
+        )
+    elif not isinstance(
+        reply_to, (types.MessageReplyHeader, types.MessageReplyStoryHeader)
+    ):
+        reply_to = None
+    rich_obj = getattr(result, "rich_message", None)
+    if rich_obj is None and isinstance(rich_message, types.RichMessage):
+        rich_obj = rich_message
+    msg = types.Message(
+        id=result.id,
+        peer_id=await client._get_peer(input_entity),
+        message=request.message,
+        date=result.date,
+        out=result.out,
+        silent=request.silent,
+        media=result.media,
+        entities=result.entities,
+        reply_markup=request.reply_markup,
+        ttl_period=result.ttl_period,
+        reply_to=reply_to,
+        rich_message=rich_obj,
+    )
+    msg._finish_init(client, {}, input_entity)
+    return msg
+
+
 def install_rich_message_support():
+    from herokutl.tl import types as tl_types
     from herokutl.tl.custom.message import Message
 
     if getattr(Message, "_heroku_rich_message_support", False):
@@ -276,21 +532,42 @@ def install_rich_message_support():
 
     original_text = Message.text
     original_raw_text = Message.raw_text
+    patched_message_cls = tl_types.Message
+    original_bytes = patched_message_cls._bytes
+    original_to_dict = patched_message_cls.to_dict
 
     def get_message(self):
         native = getattr(self, "_heroku_rich_message_native", None)
+        if _is_raw_wire(self):
+            raw_text = getattr(self, "_heroku_message_text", None)
+            if (
+                raw_text is None
+                and native is not None
+                and _use_empty_message_fallback(self)
+            ):
+                return ""
+            return raw_text
         if native is not None:
             return rich_message_to_html(native)
         return getattr(self, "_heroku_message_text", None)
 
     def set_message(self, value):
         self._heroku_message_text = value
+        self._heroku_rich_message_native = None
 
     def get_rich_message(self):
         native = getattr(self, "_heroku_rich_message_native", None)
+        if _is_raw_wire(self):
+            return native
         return rich_message_to_html(native) if native is not None else None
 
     def set_rich_message(self, value):
+        if isinstance(value, str):
+            native = getattr(self, "_heroku_rich_message_native", None)
+            if native is not None and value == rich_message_to_html(native):
+                return
+            self._heroku_rich_message_native = None
+            return
         self._heroku_rich_message_native = value
 
     def get_text(self):
@@ -312,11 +589,21 @@ def install_rich_message_support():
     def get_rich_message_entity(self):
         return getattr(self, "_heroku_rich_message_native", None)
 
+    def patched_bytes(self):
+        with _raw_wire_context(self, fallback_empty_message=True):
+            return original_bytes(self)
+
+    def patched_to_dict(self):
+        with _raw_wire_context(self):
+            return original_to_dict(self)
+
     Message.message = property(get_message, set_message)
     Message.rich_message = property(get_rich_message, set_rich_message)
     Message.text = property(get_text, set_text)
     Message.raw_text = property(get_raw_text, set_raw_text)
     Message.rich_message_entity = property(get_rich_message_entity)
+    patched_message_cls._bytes = patched_bytes
+    patched_message_cls.to_dict = patched_to_dict
     Message._heroku_rich_message_support = True
 
 

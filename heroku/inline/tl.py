@@ -222,7 +222,9 @@ class TelethonBot:
     @staticmethod
     def _rich_input(html=None, markdown=None, rich_message=None):
         if rich_message is not None:
-            return rich_message
+            from ..utils.rich import rich_output_to_input
+
+            return rich_output_to_input(rich_message)
         if html is not None:
             return InputRichMessageHTML(html=html)
         if markdown is not None:
@@ -283,7 +285,21 @@ class TelethonBot:
             rich_message=rich_input,
         )
         result = await self.client(request)
-        return self.client._get_response_message(request, result, entity)
+        if isinstance(result, types.UpdateShortSentMessage):
+            from ..utils.rich import build_short_sent_message
+
+            return self._with_message_id_alias(
+                await build_short_sent_message(
+                    self.client,
+                    request,
+                    result,
+                    entity,
+                    rich_message=rich_message,
+                )
+            )
+        return self._with_message_id_alias(
+            self.client._get_response_message(request, result, entity)
+        )
 
     async def edit_rich_message(
         self,

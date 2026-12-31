@@ -37,14 +37,15 @@ from herokutl.tl.tlobject import TLRequest
 from herokutl.tl.types import (
     ChannelFull,
     InputReplyToMessage,
-    InputRichMessage,
     InputRichMessageHTML,
     InputRichMessageMarkdown,
     InputSendMessageRichMessageDraftAction,
     Message,
+    MessageEmpty,
     Updates,
     UpdatesCombined,
     UpdateShort,
+    UpdateShortSentMessage,
     User,
     UserFull,
 )
@@ -219,63 +220,15 @@ class CustomTelegramClient(TelegramClient):
 
     @staticmethod
     def _rich_output_block_to_input(block):
-        from herokutl.tl.types import (
-            InputGeoPoint,
-            InputGeoPointEmpty,
-            InputPageBlockMap,
-        )
+        from .utils.rich import rich_output_block_to_input
 
-        block = copy.deepcopy(block)
-        if type(block).__name__ == "PageBlockMap":
-            geo = block.geo
-            if type(geo).__name__ == "GeoPoint":
-                geo = InputGeoPoint(
-                    lat=geo.lat,
-                    long=geo.long,
-                    accuracy_radius=geo.accuracy_radius,
-                )
-            else:
-                geo = InputGeoPointEmpty()
-            return InputPageBlockMap(
-                geo=geo,
-                zoom=block.zoom,
-                w=block.w,
-                h=block.h,
-                caption=block.caption,
-            )
-
-        for field in ("blocks", "items"):
-            value = getattr(block, field, None)
-            if isinstance(value, list):
-                setattr(
-                    block,
-                    field,
-                    [CustomTelegramClient._rich_output_block_to_input(item) for item in value],
-                )
-        return block
+        return rich_output_block_to_input(block)
 
     @staticmethod
     def _rich_output_to_input(rich_message):
-        if type(rich_message).__name__ != "RichMessage":
-            return rich_message
+        from .utils.rich import rich_output_to_input
 
-        photos = [
-            tl_utils.get_input_photo(photo)
-            for photo in getattr(rich_message, "photos", [])
-        ]
-        documents = [
-            tl_utils.get_input_document(document)
-            for document in getattr(rich_message, "documents", [])
-        ]
-        return InputRichMessage(
-            blocks=[
-                CustomTelegramClient._rich_output_block_to_input(block)
-                for block in getattr(rich_message, "blocks", [])
-            ],
-            rtl=getattr(rich_message, "rtl", None),
-            photos=photos,
-            documents=documents,
-        )
+        return rich_output_to_input(rich_message)
 
     @staticmethod
     def _rich_input(
@@ -360,7 +313,18 @@ class CustomTelegramClient(TelegramClient):
             reply_markup=self.build_reply_markup(buttons),
             rich_message=rich_input,
         )
-        return self._get_response_message(request, await self(request), input_entity)
+        result = await self(request)
+        if isinstance(result, UpdateShortSentMessage):
+            from .utils.rich import build_short_sent_message
+
+            return await build_short_sent_message(
+                self,
+                request,
+                result,
+                input_entity,
+                rich_message=rich_message,
+            )
+        return self._get_response_message(request, result, input_entity)
 
     async def edit_rich_message(
         self,
@@ -400,12 +364,24 @@ class CustomTelegramClient(TelegramClient):
                 id=tl_utils.get_message_id(message),
             )
         )
-        rich_message = result.messages[0].rich_message if result.messages else None
-        if raw or rich_message is None:
-            return rich_message
+        messages = getattr(result, "messages", None) or ()
+        msg = messages[0] if messages else None
+        if msg is None or isinstance(msg, MessageEmpty):
+            return None
+        native = getattr(msg, "rich_message_entity", None)
+        if native is None:
+            candidate = getattr(msg, "rich_message", None)
+            if (
+                candidate is not None
+                and not isinstance(candidate, str)
+                and hasattr(candidate, "blocks")
+            ):
+                native = candidate
+        if raw or native is None:
+            return native
         from .utils.rich import rich_message_to_html
 
-        return rich_message_to_html(rich_message)
+        return rich_message_to_html(native)
 
     async def translate_rich_message(
         self,
