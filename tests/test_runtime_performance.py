@@ -4,6 +4,7 @@ import ast
 import asyncio
 import base64
 import collections
+import concurrent.futures
 import contextlib
 import copy
 import enum
@@ -13,6 +14,7 @@ import html
 import inspect
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -30,7 +32,7 @@ import weakref
 import orjson
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, mock_open, patch
 from urllib.parse import quote
 
 
@@ -1200,29 +1202,401 @@ class GitPollerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ast.literal_eval(interval_kw.value), fetch_interval)
 
 
+class PlatformMetricsTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = [100.0]
+        self.pid = [1000]
+        self.platform_name = "linux"
+        self.time_mod = SimpleNamespace(
+            monotonic=lambda: self.clock[0],
+            time=lambda: 2000.0,
+        )
+        self.os_mod = SimpleNamespace(
+            getpid=lambda: self.pid[0],
+            scandir=os.scandir,
+            path=os.path,
+        )
+        self.sys_mod = SimpleNamespace(platform=self.platform_name)
+        self.ns = {
+            "contextlib": contextlib,
+            "math": math,
+            "os": self.os_mod,
+            "sys": self.sys_mod,
+            "threading": threading,
+            "time": self.time_mod,
+        }
+        for name in (
+            "_PROC_ROOT",
+            "_RAM_LOCK",
+            "_ram_proc",
+            "_ram_proc_pid",
+            "_CPU_LOCK",
+            "_CPU_MIN_INTERVAL",
+            "_cpu_proc",
+            "_cpu_proc_pid",
+            "_cpu_last_sample_ts",
+            "_cpu_last_host_times",
+            "_cpu_cached_bot",
+            "_cpu_cached_host",
+            "_cpu_primed",
+            "_clamp_percent",
+            "_get_logical_cpus",
+            "_read_host_cpu_times",
+            "_rss_bytes",
+            "_get_ram_process",
+            "_iter_linux_child_pids",
+            "get_ram_usage",
+            "prime_cpu_stats",
+            "get_cpu_stats",
+            "get_cpu_usage",
+        ):
+            load_definition("heroku/utils/platform.py", name, self.ns)
+
+    def _make_fake_psutil(
+        self,
+        *,
+        proc_values=None,
+        host_values=None,
+        host_cpu_times=None,
+        logical_cpus=4,
+        cpu_count_error=None,
+        host_error=None,
+        proc_times=None,
+        create_time=None,
+        rss_by_pid=None,
+        children_by_pid=None,
+    ):
+        class NoSuchProcess(Exception):
+            pass
+
+        class AccessDenied(Exception):
+            pass
+
+        proc_iter = iter(proc_values if proc_values is not None else [0.0])
+        host_iter = iter(host_values if host_values is not None else [0.0])
+        host_times_iter = iter(host_cpu_times) if host_cpu_times is not None else None
+        created_procs = []
+        proc_calls = []
+        host_calls = []
+
+        def fake_host_cpu_percent(*, interval=0.1):
+            host_calls.append(interval)
+            if host_error is not None:
+                raise host_error
+            return next(host_iter)
+
+        def fake_host_cpu_times():
+            if host_error is not None:
+                raise host_error
+            if host_times_iter is None:
+                raise AttributeError("no cpu_times")
+            return next(host_times_iter)
+
+        def fake_cpu_count(logical=True):
+            if cpu_count_error is not None:
+                raise cpu_count_error
+            return logical_cpus
+
+        class FakeProcess:
+            def __init__(self, pid):
+                self.pid = pid
+                created_procs.append(pid)
+
+            def cpu_percent(self, *, interval=0.1):
+                proc_calls.append((self.pid, interval))
+                return next(proc_iter)
+
+            def cpu_times(self):
+                if proc_times is None:
+                    raise AttributeError("no cpu_times")
+                return proc_times
+
+            def create_time(self):
+                if create_time is None:
+                    raise AttributeError("no create_time")
+                return create_time
+
+            def memory_info(self):
+                val = (rss_by_pid or {}).get(self.pid, 0)
+                if isinstance(val, BaseException):
+                    raise val
+                return SimpleNamespace(rss=val)
+
+            def children(self, recursive=False):
+                return list((children_by_pid or {}).get(self.pid, []))
+
+        fake_psutil = SimpleNamespace(
+            Process=FakeProcess,
+            cpu_percent=fake_host_cpu_percent,
+            cpu_times=fake_host_cpu_times,
+            cpu_count=Mock(side_effect=fake_cpu_count),
+            NoSuchProcess=NoSuchProcess,
+            AccessDenied=AccessDenied,
+        )
+        return fake_psutil, created_procs, proc_calls, host_calls
+
+    def test_cpu_sampler_non_blocking_normalizes_and_caches_within_window(self):
+        fake_psutil, _, proc_calls, host_calls = self._make_fake_psutil(
+            proc_values=[0.0, 100.0, 20.0],
+            host_values=[0.0, 42.5, 10.0],
+            logical_cpus=4,
+        )
+        with patch.dict(sys.modules, {"psutil": fake_psutil}):
+            self.ns["prime_cpu_stats"]()
+            self.assertEqual(proc_calls, [(1000, None)])
+            self.assertEqual(host_calls, [None])
+
+            # Within < 1.0s window: returns cached values with zero psutil calls
+            self.clock[0] = 100.4
+            self.assertEqual(self.ns["get_cpu_stats"](), (0.0, 0.0))
+            self.assertEqual(len(proc_calls), 1)
+            self.assertEqual(len(host_calls), 1)
+
+            # After >= 1.0s window: refreshes and normalizes bot CPU by logical_cpus
+            self.clock[0] = 101.0
+            self.assertEqual(self.ns["get_cpu_stats"](), (25.0, 42.5))
+            self.assertEqual(self.ns["get_cpu_usage"](), "25.00")
+            self.assertNotIn("%", self.ns["get_cpu_usage"]())
+
+            # Still within < 1.0s of 101.0: cached, no extra calls
+            self.clock[0] = 101.9
+            self.assertEqual(self.ns["get_cpu_stats"](), (25.0, 42.5))
+            self.assertEqual(len(proc_calls), 2)
+            self.assertEqual(len(host_calls), 2)
+
+            # After >= 1.0s again: refreshes again
+            self.clock[0] = 102.0
+            self.assertEqual(self.ns["get_cpu_stats"](), (5.0, 10.0))
+            self.assertTrue(all(interval is None for _, interval in proc_calls))
+            self.assertTrue(all(interval is None for interval in host_calls))
+
+    def test_cpu_sampler_cross_thread_host_times_delta(self):
+        CPUTimes = collections.namedtuple("scputimes", ["user", "system", "idle", "iowait"])
+        fake_psutil, _, proc_calls, host_calls = self._make_fake_psutil(
+            proc_values=[0.0, 40.0, 80.0],
+            host_cpu_times=[
+                CPUTimes(user=15.0, system=5.0, idle=75.0, iowait=5.0),   # busy=20, total=100 -> 20%
+                CPUTimes(user=22.0, system=8.0, idle=85.0, iowait=5.0),   # delta busy=10, total=20 -> 50%
+                CPUTimes(user=24.0, system=9.0, idle=92.0, iowait=5.0),   # delta busy=3, total=10 -> 30%
+            ],
+            logical_cpus=4,
+            proc_times=SimpleNamespace(user=8.0, system=2.0),
+            create_time=1900.0,
+        )
+        with patch.dict(sys.modules, {"psutil": fake_psutil}):
+            # Main thread unprimed: boot-average host CPU (non-zero!) & lifetime bot CPU
+            self.assertEqual(self.ns["get_cpu_stats"](), (2.5, 20.0))
+            self.assertEqual(host_calls, [])
+
+            # Worker thread after >= 1.0s: rolling delta via shared _cpu_last_host_times
+            self.clock[0] = 101.5
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                worker_stats = pool.submit(self.ns["get_cpu_stats"]).result()
+            self.assertEqual(worker_stats, (10.0, 50.0))
+
+            # Back on main thread after >= 1.0s: continues rolling delta cleanly
+            self.clock[0] = 103.0
+            self.assertEqual(self.ns["get_cpu_stats"](), (20.0, 30.0))
+            self.assertEqual(host_calls, [])
+            self.assertTrue(all(interval is None for _, interval in proc_calls))
+
+    def test_prime_cpu_stats_is_idempotent_for_same_pid(self):
+        CPUTimes = collections.namedtuple("scputimes", ["user", "system", "idle", "iowait"])
+        fake_psutil, created_procs, proc_calls, _ = self._make_fake_psutil(
+            proc_values=[0.0, 60.0],
+            host_cpu_times=[
+                CPUTimes(user=10.0, system=0.0, idle=90.0, iowait=0.0),
+                CPUTimes(user=15.0, system=5.0, idle=100.0, iowait=0.0),
+            ],
+            logical_cpus=2,
+        )
+        with patch.dict(sys.modules, {"psutil": fake_psutil}):
+            self.ns["prime_cpu_stats"]()
+            first_ts = self.ns["_cpu_last_sample_ts"]
+            self.assertEqual(created_procs, [1000])
+            self.assertEqual(len(proc_calls), 1)
+
+            # Second prime_cpu_stats() on same PID is a no-op (does not reset timestamp/deltas)
+            self.clock[0] = 100.8
+            self.ns["prime_cpu_stats"]()
+            self.assertEqual(self.ns["_cpu_last_sample_ts"], first_ts)
+            self.assertEqual(created_procs, [1000])
+            self.assertEqual(len(proc_calls), 1)
+
+            # Sampling at 101.0 uses original baseline from 100.0
+            self.clock[0] = 101.0
+            self.assertEqual(self.ns["get_cpu_stats"](), (30.0, 50.0))
+
+    def test_cpu_sampler_handles_unprimed_pid_change_clamping_and_errors(self):
+        fake_psutil, created_procs, proc_calls, host_calls = self._make_fake_psutil(
+            proc_values=[0.0, 600.0, 0.0],
+            host_values=[15.0, 140.0, 22.0],
+            logical_cpus=4,
+            proc_times=SimpleNamespace(user=8.0, system=2.0),
+            create_time=1900.0,  # elapsed = 100s -> 10s / 100s * 100 / 4 = 2.5%
+        )
+        with patch.dict(sys.modules, {"psutil": fake_psutil}):
+            # Unprimed call computes lifetime average without sleeping
+            self.assertEqual(self.ns["get_cpu_stats"](), (2.5, 15.0))
+            self.assertEqual(created_procs, [1000])
+
+            # Clamps above 100%
+            self.clock[0] = 102.0
+            self.assertEqual(self.ns["get_cpu_stats"](), (100.0, 100.0))
+
+            # PID change (fork) re-primes with new Process
+            self.pid[0] = 2000
+            self.clock[0] = 102.1
+            self.assertEqual(self.ns["get_cpu_stats"](), (2.5, 22.0))
+            self.assertEqual(created_procs, [1000, 2000])
+            self.assertTrue(all(interval is None for _, interval in proc_calls))
+            self.assertTrue(all(interval is None for interval in host_calls))
+
+        # Unprimed get_cpu_stats() when cpu_count() raises PermissionError degrades to logical_cpus=1
+        count_err_psutil, _, _, _ = self._make_fake_psutil(
+            proc_values=[0.0, 35.0],
+            host_values=[12.0, 18.0],
+            cpu_count_error=PermissionError("no cpu_count"),
+            proc_times=SimpleNamespace(user=4.0, system=1.0),
+            create_time=1900.0,  # 5s / 100s * 100 / 1 = 5.0%
+        )
+        self.ns["_cpu_primed"] = False
+        self.ns["_cpu_proc"] = None
+        self.ns["_cpu_proc_pid"] = None
+        with patch.dict(sys.modules, {"psutil": count_err_psutil}):
+            self.assertEqual(self.ns["get_cpu_stats"](), (5.0, 12.0))
+            self.clock[0] = 110.0
+            self.assertEqual(self.ns["get_cpu_stats"](), (35.0, 18.0))
+
+        # PermissionError on host cpu_percent still returns valid bot CPU
+        err_psutil, _, _, _ = self._make_fake_psutil(
+            proc_values=[0.0, 40.0],
+            logical_cpus=2,
+            host_error=PermissionError("no /proc/stat"),
+        )
+        self.ns["_cpu_primed"] = False
+        self.ns["_cpu_proc"] = None
+        self.ns["_cpu_proc_pid"] = None
+        with patch.dict(sys.modules, {"psutil": err_psutil}):
+            self.ns["prime_cpu_stats"]()
+            self.clock[0] = 200.0
+            self.assertEqual(self.ns["get_cpu_stats"](), (20.0, 0.0))
+
+    def test_clamp_percent_guards_nan_and_inf(self):
+        clamp = self.ns["_clamp_percent"]
+        self.assertEqual(clamp(float("nan")), 0.0)
+        self.assertEqual(clamp(float("inf")), 0.0)
+        self.assertEqual(clamp(float("-inf")), 0.0)
+        self.assertEqual(clamp(150.0), 100.0)
+        self.assertEqual(clamp(-5.0), 0.0)
+        self.assertEqual(clamp(42.5), 42.5)
+
+    def test_ram_usage_linux_proc_children_cycle_safe_and_cached_proc(self):
+        mb = 1024 * 1024
+        with tempfile.TemporaryDirectory() as tmpdir:
+            def write_children(pid, content):
+                task_dir = Path(tmpdir) / str(pid) / "task" / str(pid)
+                task_dir.mkdir(parents=True, exist_ok=True)
+                (task_dir / "children").write_text(content, encoding="ascii")
+
+            write_children(100, "200 300 400")
+            write_children(200, "100 500")  # cycle back to 100 + grandchild 500
+            write_children(300, "")
+            write_children(400, "")
+            write_children(500, "200")  # cycle back to 200
+
+            self.ns["_PROC_ROOT"] = tmpdir
+            self.pid[0] = 100
+            rss_map = {}
+            fake_psutil, created_procs, _, _ = self._make_fake_psutil(
+                rss_by_pid=rss_map,
+            )
+            rss_map.update(
+                {
+                    100: 10 * mb,
+                    200: 5 * mb,
+                    300: fake_psutil.NoSuchProcess(),
+                    400: fake_psutil.AccessDenied(),
+                    500: 2 * mb,
+                }
+            )
+            fake_psutil.Process.children = Mock(
+                side_effect=AssertionError("slow proc.children() should not be called")
+            )
+
+            with patch.dict(sys.modules, {"psutil": fake_psutil}):
+                self.assertEqual(self.ns["get_ram_usage"](), 17.0)
+                # Root process is cached across repeated calls with same PID
+                self.assertEqual(self.ns["get_ram_usage"](), 17.0)
+                self.assertEqual(created_procs.count(100), 1)
+                fake_psutil.Process.children.assert_not_called()
+
+    def test_ram_usage_falls_back_on_non_linux_or_unreadable_proc(self):
+        mb = 1024 * 1024
+        child_proc = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=4 * mb))
+        fake_psutil, _, _, _ = self._make_fake_psutil(
+            rss_by_pid={1000: 12 * mb},
+            children_by_pid={1000: [child_proc]},
+        )
+
+        # Non-Linux fallback
+        self.sys_mod.platform = "darwin"
+        with patch.dict(sys.modules, {"psutil": fake_psutil}):
+            self.assertEqual(self.ns["get_ram_usage"](), 16.0)
+
+        # Linux fallback when /proc/<pid>/task cannot be read
+        self.sys_mod.platform = "linux"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.ns["_PROC_ROOT"] = tmpdir  # no 1000/task subdir
+            with patch.dict(sys.modules, {"psutil": fake_psutil}):
+                self.assertEqual(self.ns["get_ram_usage"](), 16.0)
+
+        # Linux fallback when CONFIG_PROC_CHILDREN=n (task/<tid> exists without children file)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "1000" / "task" / "1000").mkdir(parents=True)
+            self.ns["_PROC_ROOT"] = tmpdir
+            with patch.dict(sys.modules, {"psutil": fake_psutil}):
+                self.assertEqual(self.ns["get_ram_usage"](), 16.0)
+
+
 class RuntimeInfoTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.thread_ids = []
+        self.clock = [500.0]
+        self.perf_ns = [1_000_000_000]
+        self.git_calls = {"commit_url": 0, "up_to_date": 0, "git_status": 0}
+        self.run_sync_calls = 0
 
-        def metric(value):
+        def metric(key, value):
             def collect():
                 self.thread_ids.append(threading.get_ident())
-                return value
+                self.git_calls[key] += 1
+                return value() if callable(value) else value
 
             return collect
 
         async def get_placeholders(data, template):
             return data
 
-        run_sync = load_definition(
+        raw_run_sync = load_definition(
             "heroku/utils/other.py", "run_sync", {"asyncio": asyncio, "functools": functools}
         )
+
+        async def tracked_run_sync(func, *args, **kwargs):
+            self.run_sync_calls += 1
+            return await raw_run_sync(func, *args, **kwargs)
+
+        self.cpu_stats_mock = Mock(return_value=(1.5, 12.5))
+        self.prime_cpu_mock = Mock()
+        self.answer_mock = AsyncMock(side_effect=lambda msg, *a, **kw: msg)
+        self.answer_rich_mock = AsyncMock()
         self.utils = SimpleNamespace(
-            run_sync=run_sync,
-            is_up_to_date=metric(True),
-            get_commit_url=metric("build"),
-            get_cpu_usage=metric("0.00"),
-            get_git_status=metric("Clean"),
+            run_sync=tracked_run_sync,
+            is_up_to_date=metric("up_to_date", True),
+            get_commit_url=metric("commit_url", "build"),
+            get_cpu_stats=self.cpu_stats_mock,
+            prime_cpu_stats=self.prime_cpu_mock,
+            get_git_status=metric("git_status", "Clean"),
             escape_html=lambda value: html.escape(str(value)),
             get_named_platform=lambda: "VDS",
             get_named_platform_emoji=lambda: "",
@@ -1230,17 +1604,39 @@ class RuntimeInfoTest(unittest.IsolatedAsyncioTestCase):
             formatted_uptime=lambda: "1:00",
             get_ram_usage=lambda: 1,
             get_placeholders=get_placeholders,
+            answer=self.answer_mock,
+            answer_with_media_fallback=self.answer_rich_mock,
         )
         self.mock_psutil = SimpleNamespace(
-            cpu_count=Mock(return_value=1),
-            cpu_percent=Mock(return_value=0),
+            cpu_count=Mock(side_effect=lambda logical=True: 4 if logical else 2),
+            cpu_percent=Mock(side_effect=AssertionError("psutil.cpu_percent should not be called directly")),
         )
         psutil_patcher = patch.dict(sys.modules, {"psutil": self.mock_psutil})
         psutil_patcher.start()
         self.addCleanup(psutil_patcher.stop)
+
+        class FakePingRequest:
+            def __init__(self, ping_id):
+                self.ping_id = ping_id
+
+        class FakeWebpageMediaEmptyError(Exception):
+            pass
+
+        class FakeInputMediaWebPage:
+            def __init__(self, url, optional=True):
+                self.url = url
+                self.optional = optional
+
+        self.FakePingRequest = FakePingRequest
+        self.time_mod = SimpleNamespace(
+            monotonic=lambda: self.clock[0],
+            perf_counter_ns=lambda: self.perf_ns[0],
+        )
         self.namespace = {
+            "asyncio": asyncio,
             "utils": self.utils,
-            "time": time,
+            "time": self.time_mod,
+            "random": random,
             "re": re,
             "logger": Mock(),
             "get_display_name": lambda user: "Tester",
@@ -1248,45 +1644,313 @@ class RuntimeInfoTest(unittest.IsolatedAsyncioTestCase):
             "lib_platform": SimpleNamespace(
                 python_version=lambda: "3.10", node=lambda: "test", release=lambda: "test"
             ),
-            "version": SimpleNamespace(__version__=(6, 6, 6), branch="test"),
+            "version": SimpleNamespace(__version__=(6, 6, 6), branch="test", NO_GIT=False),
             "herokutl": SimpleNamespace(__version__="2.2.0.dev4"),
-            "DEFAULT_INFO_MESSAGE": "fallback {build}",
+            "DEFAULT_INFO_MESSAGE": "fallback {build} {cpu_usage}",
+            "PingRequest": FakePingRequest,
+            "WebpageMediaEmptyError": FakeWebpageMediaEmptyError,
+            "InputMediaWebPage": FakeInputMediaWebPage,
         }
-        collect = load_definition(
+        collect_git = load_definition(
+            "heroku/modules/heroku_info.py", "HerokuInfoMod._collect_git_info", self.namespace
+        )
+        get_runtime = load_definition(
             "heroku/modules/heroku_info.py", "HerokuInfoMod._get_runtime_info", self.namespace
+        )
+        get_cpu_counts = load_definition(
+            "heroku/modules/heroku_info.py", "HerokuInfoMod._get_cpu_counts", self.namespace
+        )
+        self.get_os_name = load_definition(
+            "heroku/modules/heroku_info.py", "HerokuInfoMod._get_os_name", self.namespace
         )
         self.render = load_definition(
             "heroku/modules/heroku_info.py", "HerokuInfoMod._render_info", self.namespace
         )
-        self.module = SimpleNamespace(
-            _client=SimpleNamespace(heroku_me=SimpleNamespace(id=1)),
-            strings={"up-to-date": "current", "update_required": "update {prefix}"},
-            get_prefix=lambda: ".",
-            _get_os_name=lambda: "Linux",
-            _get_runtime_info=collect,
-            _get_effective_banner=lambda: (None, False),
-            _get_effective_info_template=lambda key: "{build}|{cpu_usage}|{git_status}|{upd}",
+        self.infocmd = load_definition(
+            "heroku/modules/heroku_info.py", "HerokuInfoMod.infocmd", self.namespace
         )
 
-    async def test_metrics_run_in_the_worker_and_rendering_is_preserved(self):
-        text = await self.render(self.module, time.perf_counter_ns())
-        self.assertEqual(text, "build|0.00|Clean|current")
-        self.assertEqual(len(self.thread_ids), 4)
+        self.client_calls = []
+
+        async def fake_client_call(req):
+            self.client_calls.append(req)
+            self.perf_ns[0] += 25_000_000  # 25 ms simulated DC RTT
+            return SimpleNamespace(ping_id=req.ping_id)
+
+        client = Mock(side_effect=fake_client_call)
+        client.heroku_me = SimpleNamespace(id=1)
+
+        self.module = SimpleNamespace(
+            _GIT_INFO_TTL=30.0,
+            _os_name_cache=None,
+            _cpu_counts_cache=None,
+            _commit_url_cache=None,
+            _git_info_cache=None,
+            _git_info_ts=0.0,
+            _git_info_lock=None,
+            _client=client,
+            config={
+                "rich_mode": False,
+                "ping_emoji": "☃️",
+                "quote_media": False,
+                "invert_media": False,
+            },
+            strings={
+                "up-to-date": "current",
+                "update_required": "update {prefix}",
+                "non_detectable": "Unknown OS",
+                "no_banner": "no banner {link}",
+            },
+            get_prefix=lambda: ".",
+            _get_os_name=lambda: "Linux",
+            _get_effective_banner=lambda: (None, False),
+            _get_effective_info_template=lambda key="info_message": "{build}|{cpu_usage}|{cpu}|{git_status}|{upd}",
+        )
+        self.module._collect_git_info = functools.partial(collect_git, self.module)
+        self.module._get_runtime_info = functools.partial(get_runtime, self.module)
+        self.module._get_cpu_counts = functools.partial(get_cpu_counts, self.module)
+        self.module._render_info = functools.partial(self.render, self.module)
+
+    def test_no_boot_time_client_ready_psutil_import(self):
+        tree = ast.parse((ROOT / "heroku/modules/heroku_info.py").read_text())
+        info_cls = next(
+            node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "HerokuInfoMod"
+        )
+        methods = {
+            stmt.name
+            for stmt in info_cls.body
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        self.assertNotIn("client_ready", methods)
+
+    async def test_metrics_run_in_worker_and_use_single_consistent_cpu_sample(self):
+        text = await self.render(self.module, self.perf_ns[0])
+        self.assertEqual(
+            text,
+            "build|1.50%|2 (4) core(-s); 12.5% total|Clean|current",
+        )
+        self.assertEqual(len(self.thread_ids), 3)
         self.assertNotIn(threading.get_ident(), self.thread_ids)
-        self.mock_psutil.cpu_percent.assert_called_once()
+        self.cpu_stats_mock.assert_called_once_with()
+        self.mock_psutil.cpu_percent.assert_not_called()
+
+    async def test_cpu_usage_avoids_double_percent_on_custom_and_html_templates(self):
+        for tmpl, expected in [
+            ("CPU: {cpu_usage}%", "CPU: 1.50%"),
+            ("CPU: {cpu_usage} %", "CPU: 1.50 %"),
+            ("CPU: <code>{cpu_usage}</code>%", "CPU: <code>1.50</code>%"),
+            ("CPU: <b>{cpu_usage}</b> %", "CPU: <b>1.50</b> %"),
+            ("CPU: {cpu_usage}", "CPU: 1.50%"),
+            ("<td>{cpu_usage}</td>", "<td>1.50%</td>"),
+        ]:
+            self.module._get_effective_info_template = (
+                lambda key="info_message", t=tmpl: t
+            )
+            self.assertEqual(
+                await self.render(self.module, self.perf_ns[0]),
+                expected,
+            )
+
+    async def test_cpu_counts_graceful_formatting_when_partial_or_failing(self):
+        self.module._get_effective_info_template = (
+            lambda key="info_message": "{cpu}"
+        )
+
+        # logical=False returns None, logical=True returns 4
+        self.module._cpu_counts_cache = None
+        self.mock_psutil.cpu_count.side_effect = lambda logical=True: 4 if logical else None
+        self.assertEqual(
+            await self.render(self.module, self.perf_ns[0]),
+            "4 core(-s); 12.5% total",
+        )
+
+        # logical=False raises PermissionError, logical=True returns 8
+        self.module._cpu_counts_cache = None
+        def phys_error(logical=True):
+            if not logical:
+                raise PermissionError("restricted")
+            return 8
+        self.mock_psutil.cpu_count.side_effect = phys_error
+        self.assertEqual(
+            await self.render(self.module, self.perf_ns[0]),
+            "8 core(-s); 12.5% total",
+        )
+
+        # Both raise PermissionError -> "? core(-s); ..."
+        self.module._cpu_counts_cache = None
+        self.mock_psutil.cpu_count.side_effect = PermissionError("restricted")
+        self.assertEqual(
+            await self.render(self.module, self.perf_ns[0]),
+            "? core(-s); 12.5% total",
+        )
+
+    def test_get_os_name_ignores_prefix_collision_and_follows_lang_switch(self):
+        # Exact PRETTY_NAME= match ignores PRETTY_NAME_FOO=
+        os_release = 'PRETTY_NAME_FOO="Wrong OS"\nPRETTY_NAME="Ratko Linux"\n'
+        self.module._os_name_cache = None
+        with patch("builtins.open", mock_open(read_data=os_release)) as mocked_open:
+            self.assertEqual(self.get_os_name(self.module), "Ratko Linux")
+            self.assertEqual(self.get_os_name(self.module), "Ratko Linux")
+            self.assertEqual(mocked_open.call_count, 1)
+
+        # Missing /etc/os-release caches "" and dynamically follows self.strings["non_detectable"]
+        self.module._os_name_cache = None
+        with patch("builtins.open", side_effect=FileNotFoundError) as mocked_open:
+            self.module.strings["non_detectable"] = "Unknown OS"
+            self.assertEqual(self.get_os_name(self.module), "Unknown OS")
+            self.module.strings["non_detectable"] = "Неопределено"
+            self.assertEqual(self.get_os_name(self.module), "Неопределено")
+            self.assertEqual(mocked_open.call_count, 1)
+
+    async def test_git_info_and_commit_url_caching_respects_ttl(self):
+        await self.render(self.module, self.perf_ns[0])
+        self.assertEqual(self.run_sync_calls, 1)
+        self.assertEqual(self.git_calls, {"commit_url": 1, "up_to_date": 1, "git_status": 1})
+        self.assertEqual(self.mock_psutil.cpu_count.call_count, 2)
+
+        # Warm call within 30s TTL: zero threadpool hop, zero git or cpu_count calls
+        self.clock[0] = 515.0
+        await self.render(self.module, self.perf_ns[0])
+        self.assertEqual(self.run_sync_calls, 1)
+        self.assertEqual(self.git_calls, {"commit_url": 1, "up_to_date": 1, "git_status": 1})
+        self.assertEqual(self.mock_psutil.cpu_count.call_count, 2)
+
+        # After 30s TTL expires: refreshes up_to_date & git_status, keeps commit_url cached
+        self.clock[0] = 531.0
+        await self.render(self.module, self.perf_ns[0])
+        self.assertEqual(self.run_sync_calls, 2)
+        self.assertEqual(self.git_calls, {"commit_url": 1, "up_to_date": 2, "git_status": 2})
+
+    async def test_transient_unknown_commit_url_recovers_and_concurrent_refresh_coalesces(self):
+        commit_values = iter(["Unknown", "<a>#abc1234</a>"])
+        self.utils.get_commit_url = lambda: (
+            self.git_calls.__setitem__("commit_url", self.git_calls["commit_url"] + 1)
+            or next(commit_values)
+        )
+
+        # First call returns transient "Unknown" -> must NOT be permanently cached
+        r1 = await self.module._get_runtime_info()
+        self.assertEqual(r1["build"], "Unknown")
+        self.assertIsNone(self.module._commit_url_cache)
+
+        # After TTL expires, concurrent calls coalesce into a single run_sync and recover
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+        real_run_sync = self.utils.run_sync
+
+        async def gated_run_sync(func, *args, **kwargs):
+            entered.set()
+            await gate.wait()
+            self.clock[0] += 2.0  # simulate slow git call; _git_info_ts stamped AFTER completion
+            return await real_run_sync(func, *args, **kwargs)
+
+        self.utils.run_sync = gated_run_sync
+        self.clock[0] = 540.0
+        t1 = asyncio.create_task(self.module._get_runtime_info())
+        await entered.wait()
+        t2 = asyncio.create_task(self.module._get_runtime_info())
+        await asyncio.sleep(0)
+        gate.set()
+        res1, res2 = await asyncio.gather(t1, t2)
+
+        self.assertEqual(res1["build"], "<a>#abc1234</a>")
+        self.assertIs(res1, res2)
+        self.assertEqual(self.module._commit_url_cache, "<a>#abc1234</a>")
+        self.assertEqual(self.run_sync_calls, 2)  # 1 initial + 1 coalesced refresh
+        self.assertEqual(self.module._git_info_ts, 542.0)
 
     async def test_rich_render_without_a_banner_keeps_the_empty_figure_guard(self):
         self.module._get_effective_info_template = (
-            lambda key: '<figure><img src="{banner_url}"/></figure><p>{build}</p>'
+            lambda key="info_message": '<figure><img src="{banner_url}"/></figure><p>{build}</p>'
         )
-        text = await self.render(self.module, time.perf_counter_ns(), "rich_info_message")
+        text = await self.render(self.module, self.perf_ns[0], "rich_info_message")
         self.assertEqual(text, "<p>build</p>")
 
-    async def test_unknown_placeholder_keeps_the_plain_fallback(self):
-        self.module._get_effective_info_template = lambda key: "{missing}"
-        text = await self.render(self.module, time.perf_counter_ns())
-        self.assertEqual(text, "fallback build")
+    async def test_unknown_placeholder_keeps_the_plain_fallback_with_percent(self):
+        self.module._get_effective_info_template = (
+            lambda key="info_message": "{cpu_usage}% {missing}"
+        )
+        text = await self.render(self.module, self.perf_ns[0])
+        self.assertEqual(text, "fallback build 1.50%")
         self.namespace["logger"].exception.assert_called_once()
+
+    async def test_infocmd_default_template_does_zero_extra_rpcs(self):
+        self.module.config["rich_mode"] = False
+        self.module._get_effective_info_template = (
+            lambda key="info_message": self.namespace["DEFAULT_INFO_MESSAGE"]
+        )
+        msg = SimpleNamespace(reply_to_msg_id=None)
+        await self.infocmd(self.module, msg)
+        self.assertEqual(self.answer_mock.await_count, 1)
+        self.assertEqual(self.client_calls, [])
+
+    async def test_infocmd_custom_ping_template_sends_ping_emoji_before_render(self):
+        self.module.config["rich_mode"] = False
+        self.module._get_effective_info_template = (
+            lambda key="info_message": "ping={ping}"
+        )
+        events = []
+
+        async def tracked_answer(msg, text, *args, **kwargs):
+            events.append(("answer", text))
+            if text == "☃️":
+                self.perf_ns[0] += 42_500_000  # 42.5 ms simulated edit RTT
+            return msg
+
+        orig_render = self.module._render_info
+
+        async def tracked_render(*args, **kwargs):
+            events.append(("render", kwargs.get("ping_ms")))
+            return await orig_render(*args, **kwargs)
+
+        self.utils.answer = AsyncMock(side_effect=tracked_answer)
+        self.module._render_info = tracked_render
+        msg = SimpleNamespace(reply_to_msg_id=None)
+
+        await self.infocmd(self.module, msg)
+        self.assertEqual(
+            events,
+            [
+                ("answer", "☃️"),
+                ("render", 42.5),
+                ("answer", "ping=42.5"),
+            ],
+        )
+
+    async def test_infocmd_rich_mode_measures_ping_request_and_falls_back_on_error(self):
+        self.module.config["rich_mode"] = True
+        self.module._get_effective_info_template = (
+            lambda key="info_message": "rich ping={ping}"
+        )
+        msg = SimpleNamespace(reply_to_msg_id=7)
+        await self.infocmd(self.module, msg)
+
+        self.assertEqual(len(self.client_calls), 1)
+        self.assertIsInstance(self.client_calls[0], self.FakePingRequest)
+        self.answer_rich_mock.assert_awaited_once_with(
+            msg,
+            rich_message="rich ping=25.0",
+            reply_to=7,
+        )
+
+        # Fallback gracefully if PingRequest raises
+        self.answer_rich_mock.reset_mock()
+        self.module._client.side_effect = RuntimeError("dc timeout")
+        self.perf_ns[0] = 2_000_000_000
+        await self.infocmd(self.module, msg)
+        self.answer_rich_mock.assert_awaited_once_with(
+            msg,
+            rich_message="rich ping=0.0",
+            reply_to=7,
+        )
+
+        # Skip PingRequest entirely when template has no {ping}
+        self.module._client.reset_mock()
+        self.module._get_effective_info_template = (
+            lambda key="info_message": "rich no ping"
+        )
+        await self.infocmd(self.module, msg)
+        self.module._client.assert_not_called()
 
 
 class ContentChannelOptimizationTest(unittest.IsolatedAsyncioTestCase):
@@ -1749,6 +2413,7 @@ class LazyCoreImportsTest(unittest.TestCase):
             "heroku/utils/messages.py": {"grapheme"},
             "heroku/modules/translate.py": {"deep_translator"},
             "heroku/modules/updater.py": {"aiohttp", "git"},
+            "heroku/utils/platform.py": {"psutil", "requests"},
             "heroku/modules/heroku_info.py": {"psutil", "requests"},
             "heroku/modules/loader.py": {"requests"},
         }

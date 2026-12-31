@@ -10,6 +10,7 @@
 # You can redistribute it and/or modify it under the terms of the GNU AGPLv3
 # 🔑 https://www.gnu.org/licenses/agpl-3.0.html
 
+import asyncio
 import getpass
 import logging
 import platform as lib_platform
@@ -21,6 +22,7 @@ from io import BytesIO
 import herokutl
 
 from herokutl.errors import WebpageMediaEmptyError
+from herokutl.tl.functions import PingRequest
 from herokutl.tl.types import Message
 from herokutl.types import InputMediaWebPage
 from herokutl.utils import get_display_name
@@ -63,8 +65,15 @@ class HerokuInfoMod(loader.Module):
     """Show userbot info"""
 
     strings = {"name": "RatkoInfo"}
+    _GIT_INFO_TTL = 30.0
 
     def __init__(self):
+        self._os_name_cache: str | None = None
+        self._cpu_counts_cache: tuple[int | None, int | None] | None = None
+        self._commit_url_cache: str | None = None
+        self._git_info_cache: dict | None = None
+        self._git_info_ts: float = 0.0
+        self._git_info_lock: asyncio.Lock | None = None
         self.config = loader.ModuleConfig(
             loader.ConfigValue(
                 "custom_message",
@@ -121,13 +130,47 @@ class HerokuInfoMod(loader.Module):
         )
 
     def _get_os_name(self):
+        cached = getattr(self, "_os_name_cache", None)
+        if cached is None:
+            name = ""
+            try:
+                with open("/etc/os-release") as f:
+                    for line in f:
+                        if line.startswith("PRETTY_NAME="):
+                            name = line.split("=", 1)[1].strip().strip('"')
+                            break
+            except OSError:
+                name = ""
+            self._os_name_cache = name
+            cached = name
+
+        return cached or self.strings["non_detectable"]
+
+    def _get_cpu_counts(self) -> tuple[int | None, int | None]:
+        cached = getattr(self, "_cpu_counts_cache", None)
+        if cached is not None:
+            return cached
+
         try:
-            with open("/etc/os-release") as f:
-                for line in f:
-                    if line.startswith("PRETTY_NAME"):
-                        return line.split("=")[1].strip().strip('"')
-        except FileNotFoundError:
-            return self.strings["non_detectable"]
+            import psutil
+        except Exception:
+            counts = (None, None)
+            self._cpu_counts_cache = counts
+            return counts
+
+        try:
+            phys = psutil.cpu_count(logical=False)
+        except Exception:
+            phys = None
+
+        try:
+            logical = psutil.cpu_count()
+        except Exception:
+            logical = None
+
+        counts = (phys, logical)
+        self._cpu_counts_cache = counts
+        return counts
 
     def _get_effective_info_template(
         self, template_key: str = "info_message"
@@ -176,26 +219,63 @@ class HerokuInfoMod(loader.Module):
 
         return bytes(body)
 
-    @staticmethod
-    def _get_runtime_info() -> dict:
-        """Collect blocking Git and CPU metrics outside the event loop."""
+    def _collect_git_info(self) -> dict:
+        """Collect blocking Git metadata outside the event loop."""
+        build = getattr(self, "_commit_url_cache", None)
+        if build is None:
+            build = utils.get_commit_url()
+            if getattr(version, "NO_GIT", False) or build != "Unknown":
+                self._commit_url_cache = build
+
         try:
             up_to_date = utils.is_up_to_date()
         except Exception:
             up_to_date = None
+
         return {
             "up_to_date": up_to_date,
-            "build": utils.get_commit_url(),
-            "cpu_usage": utils.get_cpu_usage(),
+            "build": build,
             "git_status": utils.get_git_status(),
         }
+
+    async def _get_runtime_info(self) -> dict:
+        """Return cached Git metadata, refreshing off the event loop on TTL expiry."""
+        now = time.monotonic()
+        cached = getattr(self, "_git_info_cache", None)
+        ttl = getattr(self, "_GIT_INFO_TTL", 30.0)
+        if (
+            cached is not None
+            and (now - getattr(self, "_git_info_ts", 0.0)) < ttl
+        ):
+            return cached
+
+        lock = getattr(self, "_git_info_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._git_info_lock = lock
+
+        async with lock:
+            now = time.monotonic()
+            cached = getattr(self, "_git_info_cache", None)
+            if (
+                cached is not None
+                and (now - getattr(self, "_git_info_ts", 0.0)) < ttl
+            ):
+                return cached
+
+            runtime = await utils.run_sync(self._collect_git_info)
+            self._git_info_cache = runtime
+            self._git_info_ts = time.monotonic()
+            return runtime
 
     async def _render_info(
         self,
         start: float,
         template_key: str = "info_message",
+        *,
+        ping_ms: float | None = None,
     ) -> str:
-        runtime = await utils.run_sync(self._get_runtime_info)
+        runtime = await self._get_runtime_info()
         try:
             if runtime["up_to_date"] is None:
                 upd = ""
@@ -250,7 +330,24 @@ class HerokuInfoMod(loader.Module):
             if "error" in swap
             else f"{swap['used']} MB / {swap['total']} MB ({swap['percent']}%)"
         )
-        import psutil
+
+        template = self._get_effective_info_template(template_key)
+        bot_cpu, host_cpu = utils.get_cpu_stats()
+        phys_cores, logical_cores = self._get_cpu_counts()
+        if phys_cores is not None and logical_cores is not None:
+            cpu_cores_str = f"{phys_cores} ({logical_cores})"
+        elif logical_cores is not None:
+            cpu_cores_str = str(logical_cores)
+        elif phys_cores is not None:
+            cpu_cores_str = str(phys_cores)
+        else:
+            cpu_cores_str = "?"
+
+        bot_cpu_str = f"{bot_cpu:.2f}"
+        if re.search(r"\{cpu_usage\}(?:\s|</[^>]+>)*%", template):
+            cpu_usage_display = bot_cpu_str
+        else:
+            cpu_usage_display = f"{bot_cpu_str}%"
 
         data = {
             "me": me,
@@ -262,7 +359,7 @@ class HerokuInfoMod(loader.Module):
             "upd": upd,
             "python_ver": lib_platform.python_version(),
             "uptime": utils.formatted_uptime(),
-            "cpu_usage": runtime["cpu_usage"],
+            "cpu_usage": cpu_usage_display,
             "ram_usage": f"{utils.get_ram_usage()} MB",
             "swap_usage": swap_usage,
             "branch": version.branch,
@@ -270,8 +367,12 @@ class HerokuInfoMod(loader.Module):
             "user": getpass.getuser(),
             "os": self._get_os_name() or self.strings["non_detectable"],
             "kernel": lib_platform.release(),
-            "cpu": f"{psutil.cpu_count(logical=False)} ({psutil.cpu_count()}) core(-s); {psutil.cpu_percent()}% total",
-            "ping": round((time.perf_counter_ns() - start) / 10**6, 3),
+            "cpu": f"{cpu_cores_str} core(-s); {host_cpu:.1f}% total",
+            "ping": (
+                round(ping_ms, 3)
+                if ping_ms is not None
+                else round((time.perf_counter_ns() - start) / 10**6, 3)
+            ),
             "htl_ver": herokutl.__version__,
             "git_status": runtime["git_status"],
         }
@@ -286,14 +387,15 @@ class HerokuInfoMod(loader.Module):
                 if rich_banner_url
                 else ""
             )
-        template = self._get_effective_info_template(template_key)
         data = await utils.get_placeholders(data, template)
 
         try:
             rendered = template.format(**data)
         except KeyError:
             logger.exception("Missing placeholder in custom_message")
-            return DEFAULT_INFO_MESSAGE.format(**data)
+            fallback_data = dict(data)
+            fallback_data["cpu_usage"] = f"{bot_cpu_str}%"
+            return DEFAULT_INFO_MESSAGE.format(**fallback_data)
 
         if template_key == "rich_info_message" and not rich_banner_url:
             # Баннер не настроен: выкидываем пустой <figure><img src=""/></figure>
@@ -311,18 +413,41 @@ class HerokuInfoMod(loader.Module):
         start = time.perf_counter_ns()
 
         if self.config["rich_mode"]:
+            template = self._get_effective_info_template("rich_info_message")
+            ping_ms = None
+            if "{ping}" in template:
+                try:
+                    ping_start = time.perf_counter_ns()
+                    await self._client(
+                        PingRequest(ping_id=random.getrandbits(63))
+                    )
+                    ping_ms = round(
+                        (time.perf_counter_ns() - ping_start) / 10**6, 3
+                    )
+                except Exception:
+                    ping_ms = None
+
             await utils.answer_with_media_fallback(
                 message,
                 rich_message=await self._render_info(
                     start,
                     template_key="rich_info_message",
+                    ping_ms=ping_ms,
                 ),
                 reply_to=getattr(message, "reply_to_msg_id", None),
             )
             return
 
+        template = self._get_effective_info_template()
         banner_url, random_cat = self._get_effective_banner()
-        rendered = await self._render_info(start)
+        ping_ms = None
+
+        if template != DEFAULT_INFO_MESSAGE and "{ping}" in template:
+            ping_start = time.perf_counter_ns()
+            message = await utils.answer(message, self.config["ping_emoji"])
+            ping_ms = round((time.perf_counter_ns() - ping_start) / 10**6, 3)
+
+        rendered = await self._render_info(start, ping_ms=ping_ms)
         media = str(banner_url)
         cat_downloaded = False
 
@@ -345,25 +470,13 @@ class HerokuInfoMod(loader.Module):
             media = None
 
         try:
-            match True:
-                case _ if self._get_effective_info_template() == DEFAULT_INFO_MESSAGE:
-                    await utils.answer(
-                        message,
-                        rendered,
-                        file=media,
-                        reply_to=getattr(message, "reply_to_msg_id", None),
-                        invert_media=self.config["invert_media"],
-                    )
-                case _:
-                    if "{ping}" in self._get_effective_info_template():
-                        message = await utils.answer(message, self.config["ping_emoji"])
-                    await utils.answer(
-                        message,
-                        rendered,
-                        file=media,
-                        reply_to=getattr(message, "reply_to_msg_id", None),
-                        invert_media=self.config["invert_media"],
-                    )
+            await utils.answer(
+                message,
+                rendered,
+                file=media,
+                reply_to=getattr(message, "reply_to_msg_id", None),
+                invert_media=self.config["invert_media"],
+            )
         except WebpageMediaEmptyError:
             await utils.answer(
                 message,

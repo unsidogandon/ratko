@@ -6,7 +6,10 @@
 
 import contextlib
 import logging
+import math
 import os
+import sys
+import threading
 import time
 from datetime import timedelta
 
@@ -14,6 +17,21 @@ import herokutl
 
 parser = herokutl.utils.sanitize_parse_mode("html")
 logger = logging.getLogger(__name__)
+
+_PROC_ROOT = "/proc"
+_RAM_LOCK = threading.Lock()
+_ram_proc = None
+_ram_proc_pid = None
+
+_CPU_LOCK = threading.Lock()
+_CPU_MIN_INTERVAL = 1.0
+_cpu_proc = None
+_cpu_proc_pid = None
+_cpu_last_sample_ts = 0.0
+_cpu_last_host_times: tuple[float, float] | None = None
+_cpu_cached_bot = 0.0
+_cpu_cached_host = 0.0
+_cpu_primed = False
 
 IS_DOCKER = "DOCKER" in os.environ
 IS_HIKKAHOST = "HIKKAHOST" in os.environ
@@ -154,16 +172,126 @@ def formatted_uptime() -> str:
     return time_formatted
 
 
+def _clamp_percent(value: float) -> float:
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val):
+        return 0.0
+    if val < 0.0:
+        return 0.0
+    if val > 100.0:
+        return 100.0
+    return val
+
+
+def _get_logical_cpus(psutil_mod) -> int:
+    try:
+        return int(psutil_mod.cpu_count() or 1)
+    except Exception:
+        return 1
+
+
+def _read_host_cpu_times(psutil_mod) -> tuple[float, float] | None:
+    try:
+        times = psutil_mod.cpu_times()
+        total = float(sum(times))
+        idle = float(getattr(times, "idle", 0.0)) + float(
+            getattr(times, "iowait", 0.0)
+        )
+        busy = max(0.0, total - idle)
+        if not (math.isfinite(total) and math.isfinite(busy)) or total <= 0.0:
+            return None
+        return (busy, total)
+    except Exception:
+        return None
+
+
+def _rss_bytes(proc) -> int:
+    info = proc.memory_info()
+    rss = getattr(info, "rss", None)
+    return info[0] if rss is None else rss
+
+
+def _get_ram_process(psutil_mod):
+    global _ram_proc, _ram_proc_pid
+    pid = os.getpid()
+    with _RAM_LOCK:
+        if _ram_proc is None or _ram_proc_pid != pid:
+            _ram_proc = psutil_mod.Process(pid)
+            _ram_proc_pid = pid
+        return _ram_proc, pid
+
+
+def _iter_linux_child_pids(
+    root_pid: int, proc_root: str | None = None
+) -> list[int] | None:
+    """Walk /proc/<pid>/task/*/children recursively without scanning all PIDs."""
+    base = _PROC_ROOT if proc_root is None else proc_root
+    visited = {root_pid}
+    stack = [root_pid]
+    child_pids: list[int] = []
+    root_children_readable = False
+
+    while stack:
+        pid = stack.pop()
+        task_dir = os.path.join(base, str(pid), "task")
+        try:
+            with os.scandir(task_dir) as entries:
+                for entry in entries:
+                    children_path = os.path.join(entry.path, "children")
+                    try:
+                        with open(children_path, encoding="ascii") as f:
+                            raw = f.read()
+                    except OSError:
+                        continue
+                    if pid == root_pid:
+                        root_children_readable = True
+                    for token in raw.split():
+                        try:
+                            cpid = int(token)
+                        except ValueError:
+                            continue
+                        if cpid not in visited:
+                            visited.add(cpid)
+                            child_pids.append(cpid)
+                            stack.append(cpid)
+        except OSError:
+            if pid == root_pid:
+                return None
+            continue
+
+    if not root_children_readable:
+        return None
+    return child_pids
+
+
 def get_ram_usage() -> float:
     """Returns current process tree memory usage in MB"""
     try:
         import psutil
 
-        current_process = psutil.Process(os.getpid())
-        mem = current_process.memory_info()[0] / 2.0**20
-        for child in current_process.children(recursive=True):
-            mem += child.memory_info()[0] / 2.0**20
-        return round(mem, 1)
+        current_process, pid = _get_ram_process(psutil)
+        total_rss = _rss_bytes(current_process)
+        child_pids = (
+            _iter_linux_child_pids(pid)
+            if sys.platform.startswith("linux")
+            else None
+        )
+        if child_pids is not None:
+            for cpid in child_pids:
+                try:
+                    total_rss += _rss_bytes(psutil.Process(cpid))
+                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                    continue
+        else:
+            for child in current_process.children(recursive=True):
+                try:
+                    total_rss += _rss_bytes(child)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                    continue
+        return round(total_rss / 2.0**20, 1)
     except Exception:
         return 0
 
@@ -206,24 +334,135 @@ def get_swap_usage() -> dict:
         return {"error": "Failed to get swap usage"}
 
 
-def get_cpu_usage():
-    """
-    Get CPU usage percentage using system-wide metrics
-    Falls back to psutil.cpu_percent() to avoid /proc/stat permission issues
-    """
-    import psutil
+def prime_cpu_stats() -> None:
+    """Prime non-blocking process and host CPU counters without sleeping."""
+    global _cpu_proc, _cpu_proc_pid, _cpu_last_sample_ts, _cpu_last_host_times
+    global _cpu_cached_bot, _cpu_cached_host, _cpu_primed
 
     try:
-        cpu_percent = psutil.cpu_percent(interval=0.1)
-        return f"{cpu_percent:.2f}"
-    except PermissionError:
-        try:
-            cpu_percent = psutil.cpu_percent(interval=0)
-            return f"{cpu_percent:.2f}" if cpu_percent != 0 else "0.00"
-        except Exception:
-            return "0.00"
+        import psutil
     except Exception:
-        return "0.00"
+        return
+
+    pid = os.getpid()
+    with _CPU_LOCK:
+        if _cpu_primed and _cpu_proc is not None and _cpu_proc_pid == pid:
+            return
+        try:
+            _cpu_proc = psutil.Process(pid)
+            _cpu_proc_pid = pid
+            _cpu_cached_bot = 0.0
+            _cpu_cached_host = 0.0
+            _cpu_last_host_times = None
+            with contextlib.suppress(Exception):
+                _cpu_proc.cpu_percent(interval=None)
+            host_times = _read_host_cpu_times(psutil)
+            if host_times is not None:
+                _cpu_last_host_times = host_times
+                busy, total = host_times
+                _cpu_cached_host = _clamp_percent((busy / total) * 100.0)
+            else:
+                with contextlib.suppress(Exception):
+                    _cpu_cached_host = _clamp_percent(
+                        psutil.cpu_percent(interval=None)
+                    )
+            _cpu_primed = True
+            _cpu_last_sample_ts = time.monotonic()
+        except Exception:
+            return
+
+
+def get_cpu_stats() -> tuple[float, float]:
+    """Return non-blocking (bot_cpu_percent, host_cpu_percent) normalized to 0.0..100.0."""
+    global _cpu_proc, _cpu_proc_pid, _cpu_last_sample_ts, _cpu_last_host_times
+    global _cpu_cached_bot, _cpu_cached_host, _cpu_primed
+
+    try:
+        import psutil
+    except Exception:
+        return (0.0, 0.0)
+
+    pid = os.getpid()
+    now = time.monotonic()
+
+    with _CPU_LOCK:
+        if not _cpu_primed or _cpu_proc is None or _cpu_proc_pid != pid:
+            try:
+                _cpu_proc = psutil.Process(pid)
+                _cpu_proc_pid = pid
+            except Exception:
+                return (0.0, 0.0)
+
+            logical_cpus = _get_logical_cpus(psutil)
+            bot_val = 0.0
+            try:
+                raw_proc = _cpu_proc.cpu_percent(interval=None)
+                if raw_proc:
+                    bot_val = _clamp_percent(float(raw_proc) / logical_cpus)
+                else:
+                    times = _cpu_proc.cpu_times()
+                    elapsed = time.time() - float(_cpu_proc.create_time())
+                    if elapsed > 0:
+                        bot_val = _clamp_percent(
+                            ((float(times.user) + float(times.system)) / elapsed)
+                            * 100.0
+                            / logical_cpus
+                        )
+            except Exception:
+                bot_val = 0.0
+
+            host_val = 0.0
+            host_times = _read_host_cpu_times(psutil)
+            if host_times is not None:
+                _cpu_last_host_times = host_times
+                busy, total = host_times
+                host_val = _clamp_percent((busy / total) * 100.0)
+            else:
+                _cpu_last_host_times = None
+                with contextlib.suppress(Exception):
+                    host_val = _clamp_percent(psutil.cpu_percent(interval=None))
+
+            _cpu_cached_bot = bot_val
+            _cpu_cached_host = host_val
+            _cpu_primed = True
+            _cpu_last_sample_ts = now
+            return (_cpu_cached_bot, _cpu_cached_host)
+
+        if now - _cpu_last_sample_ts >= _CPU_MIN_INTERVAL:
+            try:
+                logical_cpus = _get_logical_cpus(psutil)
+                raw_proc = _cpu_proc.cpu_percent(interval=None)
+                _cpu_cached_bot = _clamp_percent(float(raw_proc) / logical_cpus)
+            except Exception:
+                pass
+
+            host_times = _read_host_cpu_times(psutil)
+            if host_times is not None:
+                busy, total = host_times
+                if _cpu_last_host_times is not None:
+                    prev_busy, prev_total = _cpu_last_host_times
+                    delta_total = total - prev_total
+                    if delta_total > 0.0:
+                        _cpu_cached_host = _clamp_percent(
+                            ((busy - prev_busy) / delta_total) * 100.0
+                        )
+                else:
+                    _cpu_cached_host = _clamp_percent((busy / total) * 100.0)
+                _cpu_last_host_times = host_times
+            else:
+                with contextlib.suppress(Exception):
+                    _cpu_cached_host = _clamp_percent(
+                        psutil.cpu_percent(interval=None)
+                    )
+            _cpu_last_sample_ts = now
+
+        return (_cpu_cached_bot, _cpu_cached_host)
+
+
+def get_cpu_usage() -> str:
+    """Return normalized current process CPU usage percentage string without '%'."""
+    bot_cpu, _ = get_cpu_stats()
+    return f"{bot_cpu:.2f}"
 
 
 init_ts = time.perf_counter()
