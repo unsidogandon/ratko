@@ -108,14 +108,16 @@ class Evaluator(loader.Module):
         output_print = StringIO()
 
         try:
-            start_time = time.time()
+            attrs = await self.getattrs(message)
+            start_time = time.perf_counter()
             with contextlib.redirect_stdout(output_print):
                 result = await meval(
                     args,
                     globals(),
-                    **await self.getattrs(message),
+                    **attrs,
                 )
             print_output = output_print.getvalue()
+            exec_time = time.perf_counter() - start_time
 
         except Exception:
             item = HerokuException.from_exc_info(*sys.exc_info())
@@ -156,7 +158,12 @@ class Evaluator(loader.Module):
             with contextlib.suppress(Exception):
                 result = str(result.stringify())
 
-        exec_time = time.time() - start_time
+        ms_unit, s_unit = utils.get_duration_units(self.strings)
+        formatted_exec_time = utils.format_duration(
+            exec_time,
+            ms_unit=ms_unit,
+            s_unit=s_unit,
+        )
 
         with contextlib.suppress(MessageIdInvalidError):
             await utils.answer(
@@ -181,7 +188,11 @@ class Evaluator(loader.Module):
                     if print_output
                     else ""
                 )
-                + (self.strings["time_exec"].format(round(exec_time, 2))),
+                + (
+                    self.strings["time_exec"].format(
+                        utils.escape_html(formatted_exec_time)
+                    )
+                ),
             )
 
     @loader.command()

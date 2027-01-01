@@ -172,6 +172,58 @@ def formatted_uptime() -> str:
     return time_formatted
 
 
+def format_duration(
+    seconds: float,
+    *,
+    ms_unit: str = "ms",
+    s_unit: str = "s",
+) -> str:
+    """Format an elapsed duration in seconds, preferring milliseconds under 1s."""
+    val = float(seconds)
+    if not math.isfinite(val) or val <= 0.0:
+        return f"0{ms_unit}"
+
+    if val >= 1.0:
+        return f"{val:.2f}{s_unit}"
+
+    ms = val * 1000.0
+    if round(ms, 1) < 1.0:
+        if round(ms, 2) >= 0.1:
+            return f"{ms:.1f}{ms_unit}"
+        if round(ms, 2) > 0.0:
+            return f"{ms:.2f}{ms_unit}"
+        return f"<0.01{ms_unit}"
+
+    if round(ms) < 1000:
+        return f"{round(ms)}{ms_unit}"
+
+    return f"{val:.2f}{s_unit}"
+
+
+def get_duration_units(strings) -> tuple[str, str]:
+    """Safely read localized (ms_unit, s_unit) from a Strings proxy or plain dict."""
+    if strings is None:
+        return ("ms", "s")
+    if isinstance(strings, dict):
+        ms_unit = strings.get("duration_ms")
+        s_unit = strings.get("duration_s")
+    else:
+        try:
+            ms_unit = strings["duration_ms"]
+        except (KeyError, TypeError):
+            ms_unit = None
+        try:
+            s_unit = strings["duration_s"]
+        except (KeyError, TypeError):
+            s_unit = None
+
+    if not isinstance(ms_unit, str) or not ms_unit.strip() or ms_unit.startswith("Unknown strings:"):
+        ms_unit = "ms"
+    if not isinstance(s_unit, str) or not s_unit.strip() or s_unit.startswith("Unknown strings:"):
+        s_unit = "s"
+    return (ms_unit, s_unit)
+
+
 def _clamp_percent(value: float) -> float:
     try:
         val = float(value)

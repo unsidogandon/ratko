@@ -18,6 +18,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -928,6 +929,18 @@ class UpdaterMod(loader.Module):
                     exc_info=True,
                 )
 
+    def _format_restart_duration(self, start: typing.Any) -> str:
+        try:
+            if isinstance(start, bool):
+                return "n/a"
+            elapsed = time.time() - start
+            if not math.isfinite(elapsed):
+                return "n/a"
+            ms_unit, s_unit = utils.get_duration_units(self.strings)
+            return utils.format_duration(elapsed, ms_unit=ms_unit, s_unit=s_unit)
+        except Exception:
+            return "n/a"
+
     async def update_complete(self):
         async with self._restart_msg_lock:
             if self._full_restart_done:
@@ -938,11 +951,9 @@ class UpdaterMod(loader.Module):
                 return
 
             logger.debug("Self update successful! Edit message")
-            start = self.get("restart_ts")
-            try:
-                took = round(time.time() - start)
-            except Exception:
-                took = "n/a"
+            took = utils.escape_html(
+                self._format_restart_duration(self.get("restart_ts"))
+            )
 
             msg = self.strings["success"].format(took)
             msg = self._exteragram_text(msg)
@@ -971,10 +982,7 @@ class UpdaterMod(loader.Module):
                 self.set("restart_ts", None)
                 return
 
-            try:
-                took = round(time.time() - start)
-            except Exception:
-                took = "n/a"
+            took = utils.escape_html(self._format_restart_duration(start))
 
             self.set("restart_ts", None)
             self.set("selfupdatemsg", None)

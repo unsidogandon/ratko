@@ -17,6 +17,7 @@ import io
 import itertools
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -1885,7 +1886,14 @@ class TopicGuesserTest(unittest.IsolatedAsyncioTestCase):
 
 class TerminalLifecycleTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.clock = SimpleNamespace(monotonic=Mock(return_value=100), time=time.time)
+        platform_ns = {"math": math}
+        load_definition("heroku/utils/platform.py", "format_duration", platform_ns)
+        load_definition("heroku/utils/platform.py", "get_duration_units", platform_ns)
+        self.clock = SimpleNamespace(
+            monotonic=Mock(return_value=100),
+            time=time.time,
+            perf_counter=time.perf_counter,
+        )
         self.namespace = {
             "__name__": "_ratko_terminal_tests", "asyncio": asyncio, "codecs": codecs,
             "contextlib": contextlib, "functools": functools, "inspect": inspect,
@@ -1896,6 +1904,8 @@ class TerminalLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 get_chat_id=lambda message: message.chat_id,
                 ensure_child_watcher=Mock(), get_base_dir=lambda: str(ROOT),
                 answer=AsyncMock(),
+                format_duration=platform_ns["format_duration"],
+                get_duration_units=platform_ns["get_duration_units"],
             ),
             "loader": SimpleNamespace(
                 Module=type("Module", (), {}),

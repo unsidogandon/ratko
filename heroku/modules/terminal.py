@@ -96,7 +96,7 @@ class MessageEditor:
         self.config = config
         self.strings = strings
         self.request_message = request_message
-        self.start_time = time.time()
+        self.start_time = time.perf_counter()
 
     async def update_stdout(self, stdout):
         self.stdout = stdout
@@ -119,8 +119,13 @@ class MessageEditor:
         text += self.strings["end"]
 
         if self.rc is not None:
-            exec_time = time.time() - self.start_time
-            text += self.strings["time_exec"].format(round(exec_time, 2))
+            exec_time = time.perf_counter() - self.start_time
+            ms_unit, s_unit = utils.get_duration_units(self.strings)
+            text += self.strings["time_exec"].format(
+                utils.escape_html(
+                    utils.format_duration(exec_time, ms_unit=ms_unit, s_unit=s_unit)
+                )
+            )
 
         with contextlib.suppress(herokutl.errors.rpcerrorlist.MessageNotModifiedError):
             try:
@@ -214,7 +219,7 @@ class InlineMessageEditor:
         self.strings = strings
         self.config = config
         self.reply_markup = reply_markup
-        self.start_time = time.time()
+        self.start_time = time.perf_counter()
         self.last_activity = time.monotonic()
         self.process = None
         self.owner_id = getattr(getattr(form, "inline_manager", None), "_me", None)
@@ -297,7 +302,7 @@ class InlineMessageEditor:
         self.stdout = ""
         self.stderr = ""
         self.rc = None
-        self.start_time = time.time()
+        self.start_time = time.perf_counter()
         self.last_activity = time.monotonic()
         self.process = None
         self.waiting_password = False
@@ -330,8 +335,13 @@ class InlineMessageEditor:
         text += self.strings["end"]
 
         if self.rc is not None:
-            exec_time = time.time() - self.start_time
-            text += self.strings["time_exec"].format(round(exec_time, 2))
+            exec_time = time.perf_counter() - self.start_time
+            ms_unit, s_unit = utils.get_duration_units(self.strings)
+            text += self.strings["time_exec"].format(
+                utils.escape_html(
+                    utils.format_duration(exec_time, ms_unit=ms_unit, s_unit=s_unit)
+                )
+            )
 
         if self.waiting_password and self.rc is None:
             text += "\n" + self._auth_notice
