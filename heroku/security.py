@@ -13,7 +13,9 @@
 # 🔑 https://www.gnu.org/licenses/agpl-3.0.html
 
 import collections
+import functools
 import logging
+import math
 import time
 import typing
 from collections.abc import Callable
@@ -211,6 +213,206 @@ class SecurityManager:
         """Apply security groups"""
         self._sgroups = sgroups
 
+    @staticmethod
+    def _is_rule_expired(rule: dict, now: float | None = None) -> bool:
+        if not isinstance(rule, dict):
+            return True
+        expires = rule.get("expires")
+        if expires is None or expires is False or expires == 0:
+            return False
+        if (
+            not isinstance(expires, (int, float))
+            or isinstance(expires, bool)
+            or not math.isfinite(expires)
+        ):
+            return True
+        return expires <= (time.time() if now is None else now)
+
+    @staticmethod
+    def _unwrap_callable(func: typing.Any) -> typing.Any:
+        while isinstance(func, functools.partial):
+            func = func.func
+        return func
+
+    @classmethod
+    def _handler_module_names(cls, handler: typing.Any) -> set[str]:
+        names: set[str] = set()
+        if handler is None:
+            return names
+        target = cls._unwrap_callable(handler)
+        owner = getattr(target, "__self__", None)
+        if owner is not None:
+            cls_name = getattr(owner.__class__, "__name__", None)
+            if isinstance(cls_name, str) and cls_name:
+                names.add(cls_name.lower())
+            mod_name = getattr(owner, "name", None)
+            if isinstance(mod_name, str) and mod_name:
+                names.add(mod_name.lower())
+            cls_strings = getattr(owner.__class__, "strings", None)
+            if isinstance(cls_strings, dict):
+                str_name = cls_strings.get("name")
+                if isinstance(str_name, str) and str_name:
+                    names.add(str_name.lower())
+        qualname = getattr(target, "__qualname__", None)
+        if isinstance(qualname, str) and "." in qualname:
+            names.add(qualname.split(".", 1)[0].lower())
+        return names
+
+    def _extract_command(
+        self,
+        message: Message,
+        user_id: int | None = None,
+        usernames: set[str] | None = None,
+    ) -> str:
+        raw_text = getattr(message, "raw_text", None)
+        if not isinstance(raw_text, str) or not raw_text:
+            return ""
+
+        prefixes: list[str] | None = None
+        if self._db is not None and (
+            hasattr(self._db, "get_nocopy") or hasattr(self._db, "get")
+        ):
+            try:
+                prefixes = utils.normalize_prefixes(
+                    utils.user_prefixes(
+                        self._db,
+                        main.__name__,
+                        user_id,
+                        getattr(self._client, "tg_id", None),
+                    )
+                )
+            except Exception:
+                prefixes = None
+
+        if not prefixes:
+            for container in (
+                getattr(self._client, "dispatcher", None),
+                getattr(self._client, "loader", None),
+            ):
+                if container is None:
+                    continue
+                get_prefix = getattr(container, "get_prefix", None)
+                if not callable(get_prefix):
+                    continue
+                try:
+                    try:
+                        val = get_prefix(user_id)
+                    except TypeError:
+                        val = get_prefix()
+                    prefixes = utils.normalize_prefixes(val)
+                except Exception:
+                    prefixes = None
+                if prefixes:
+                    break
+
+        if prefixes:
+            ordered = sorted(prefixes, key=len, reverse=True)
+            stripped = None
+            for prefix in ordered:
+                if raw_text.startswith(prefix):
+                    stripped = raw_text[len(prefix) :]
+                    break
+            if stripped is None:
+                return ""
+        else:
+            stripped = raw_text[1:]
+
+        parts = stripped.split()
+        if not parts:
+            return ""
+
+        cmd = parts[0].strip()
+        if usernames and "@" in cmd:
+            head, mention = cmd.split("@", maxsplit=1)
+            if mention.lower() in {u.lower() for u in usernames}:
+                cmd = head
+        return cmd
+
+    def _resolve_command_target(
+        self,
+        cmd_raw: str,
+    ) -> tuple[str | None, list[Command]]:
+        """Resolve a raw command/alias token in Modules.dispatch_candidates() order:
+        1. Exact command in loader.commands
+        2. User alias in loader.aliases
+        3. Decorator alias via loader.find_alias(cmd, include_legacy=False)
+        """
+        if not isinstance(cmd_raw, str):
+            return None, []
+        cmd_clean = cmd_raw.split("@", maxsplit=1)[0].strip()
+        if not cmd_clean:
+            return None, []
+
+        cmd_lower = cmd_clean.lower()
+        loader = getattr(self._client, "loader", None)
+        if loader is None:
+            return cmd_lower, []
+
+        commands = getattr(loader, "commands", None)
+        has_commands_table = isinstance(commands, dict)
+        commands_dict = commands if has_commands_table else {}
+        cmd_handlers_map = getattr(loader, "_command_handlers", None)
+        if not isinstance(cmd_handlers_map, dict):
+            cmd_handlers_map = {}
+
+        def _handlers_for(
+            name: str, *, alias_lower: str | None = None
+        ) -> list[Command]:
+            if alias_lower is not None:
+                alias_handlers_map = getattr(loader, "_alias_handlers", None)
+                if isinstance(alias_handlers_map, dict):
+                    specific = alias_handlers_map.get(alias_lower)
+                    if specific:
+                        return list(specific)
+            handlers = list(cmd_handlers_map.get(name) or ())
+            if name in commands_dict and commands_dict[name] not in handlers:
+                handlers.append(commands_dict[name])
+            return handlers
+
+        # 1. Direct command always takes precedence over any alias
+        if has_commands_table and (
+            cmd_lower in commands_dict or cmd_clean in commands_dict
+        ):
+            matched_key = cmd_lower if cmd_lower in commands_dict else cmd_clean
+            return matched_key.lower(), _handlers_for(matched_key)
+
+        # 2. User aliases (loader.aliases) take precedence over decorator aliases
+        aliases = getattr(loader, "aliases", None)
+        if isinstance(aliases, dict):
+            user_target = aliases.get(cmd_lower)
+            if isinstance(user_target, str) and user_target.strip():
+                target_name = user_target.strip().split(maxsplit=1)[0].lower()
+                if not has_commands_table or target_name in commands_dict:
+                    return target_name, _handlers_for(target_name)
+
+        # 3. Decorator aliases via loader.find_alias(..., include_legacy=False)
+        find_alias = getattr(loader, "find_alias", None)
+        if callable(find_alias):
+            try:
+                dec_target = find_alias(cmd_clean, include_legacy=False)
+            except TypeError:
+                dec_target = find_alias(cmd_clean)
+            if isinstance(dec_target, str) and dec_target.strip():
+                target_name = dec_target.strip().split(maxsplit=1)[0].lower()
+                if not has_commands_table or target_name in commands_dict:
+                    return target_name, _handlers_for(
+                        target_name, alias_lower=cmd_lower
+                    )
+
+        # Compatibility fallback for minimal test stubs that only provide
+        # find_alias(cmd, include_legacy=True) without exposing loader.aliases
+        if not isinstance(aliases, dict) and callable(find_alias):
+            try:
+                legacy_target = find_alias(cmd_clean, include_legacy=True)
+            except TypeError:
+                legacy_target = None
+            if isinstance(legacy_target, str) and legacy_target.strip():
+                target_name = legacy_target.strip().split(maxsplit=1)[0].lower()
+                if not has_commands_table or target_name in commands_dict:
+                    return target_name, _handlers_for(target_name)
+
+        return cmd_lower, []
+
     def _reload_rights(self, *, force: bool = False):
         """
         Internal method to ensure that account owner is always in the owner list,
@@ -222,26 +424,54 @@ class SecurityManager:
             return
 
         self._rights_last_reload = now
+        now_ts = time.time()
         dirty = False
+        sgroup_dirty = False
 
         if self._client.tg_id not in self._owner:
             self._owner.append(self._client.tg_id)
             dirty = True
 
         for info in self._tsec_user.copy():
-            if info["expires"] and info["expires"] < time.time():
+            if self._is_rule_expired(info, now_ts):
                 self._tsec_user.remove(info)
                 dirty = True
 
         for info in self._tsec_chat.copy():
-            if info["expires"] and info["expires"] < time.time():
+            if self._is_rule_expired(info, now_ts):
                 self._tsec_chat.remove(info)
                 dirty = True
 
         sgroup_users = []
-        for g in self._sgroups.values():
+        for group_name, g in list(self._sgroups.items()):
+            kept = [
+                perm
+                for perm in g.permissions
+                if not self._is_rule_expired(perm, now_ts)
+            ]
+            if len(kept) != len(g.permissions):
+                if isinstance(g.permissions, list):
+                    g.permissions[:] = kept
+                else:
+                    self._sgroups[group_name] = SecurityGroup(
+                        g.name, list(g.users), kept
+                    )
+                sgroup_dirty = True
+                dirty = True
             for u in g.users:
                 sgroup_users.append(u)
+
+        if sgroup_dirty:
+            self._db.set(
+                "HerokuSecurityMod",
+                "sgroups",
+                {
+                    name: (
+                        group._asdict() if hasattr(group, "_asdict") else group
+                    )
+                    for name, group in self._sgroups.items()
+                },
+            )
 
         tsec_users = [rule["target"] for rule in self._tsec_user]
         ub_owners = self.owner.copy()
@@ -384,14 +614,23 @@ class SecurityManager:
         if isinstance(func, int):
             config = func
         else:
+            target = self._unwrap_callable(func)
+            mod_name = getattr(target, "__module__", None)
+            func_name = getattr(target, "__name__", None)
+            default_flags = getattr(
+                func, "security", getattr(target, "security", self._default)
+            )
             # Return masks there so user don't need to reboot
             # every time he changes permissions. It doesn't
             # decrease security at all, bc user anyway can
             # access this attribute
-            config = self._db.get_nocopy(__name__, "masks", {}).get(
-                f"{func.__module__}.{func.__name__}",
-                getattr(func, "security", self._default),
-            )
+            if mod_name and func_name:
+                config = self._db.get_nocopy(__name__, "masks", {}).get(
+                    f"{mod_name}.{func_name}",
+                    default_flags,
+                )
+            else:
+                config = default_flags
 
         if config & ~ALL and not config & EVERYONE:
             logger.error("Security config contains unknown bits")
@@ -401,46 +640,121 @@ class SecurityManager:
             __name__, "bounding_mask", DEFAULT_PERMISSIONS
         )
 
-    def _check_tsec_inline(self, user_id: int, command: str) -> bool:
+    def _check_tsec_inline(
+        self,
+        user_id: int,
+        command: str | None,
+        func: Command | None = None,
+    ) -> bool:
         """
         Checks if user is permitted to execute certain inline command
 
         :param user_id: user ID
         :param command: command name
+        :param func: inline handler callable if available
         :return: True if permitted, False otherwise
         """
-
-        return command and any(
-            (
-                rule["target"] == user_id
-                and rule["rule_type"] == "inline"
-                and rule["rule"] == command
-            )
-            for rule in self._tsec_user
+        cmd_lower = (
+            command.strip().lower()
+            if isinstance(command, str) and command.strip()
+            else None
         )
+        module_names: set[str] = set()
+        if callable(func):
+            module_names.update(self._handler_module_names(func))
+        elif cmd_lower:
+            loader = getattr(self._client, "loader", None)
+            inline_handlers = getattr(loader, "inline_handlers", None)
+            if isinstance(inline_handlers, dict):
+                handler = inline_handlers.get(cmd_lower)
+                if handler is not None:
+                    module_names.update(self._handler_module_names(handler))
 
-    def check_tsec(self, user_id: int, command: str) -> bool:
+        if cmd_lower is None and not module_names:
+            return False
+
+        now = time.time()
+
+        def _matches(rule: dict) -> bool:
+            if self._is_rule_expired(rule, now):
+                return False
+            rule_val = rule.get("rule")
+            if not isinstance(rule_val, str):
+                return False
+            rule_lower = rule_val.lower()
+            rule_type = rule.get("rule_type")
+            return (
+                rule_type == "inline"
+                and cmd_lower is not None
+                and rule_lower == cmd_lower
+            ) or (rule_type == "module" and rule_lower in module_names)
+
         for info in self._sgroups.values():
             if user_id in info.users:
                 for permission in info.permissions:
+                    if _matches(permission):
+                        return True
+
+        for rule in self._tsec_user:
+            if rule["target"] == user_id and _matches(rule):
+                return True
+
+        return False
+
+    def check_tsec(
+        self,
+        user_id: int,
+        command: str,
+        func: Command | None = None,
+    ) -> bool:
+        if not command:
+            return False
+
+        now = time.time()
+        effective_cmd, resolved_handlers = self._resolve_command_target(command)
+        if not effective_cmd:
+            return False
+
+        handlers = [func] if func is not None else resolved_handlers
+
+        module_names: set[str] = set()
+        for handler in handlers:
+            module_names.update(self._handler_module_names(handler))
+
+        for info in self._sgroups.values():
+            if user_id in info.users:
+                for permission in info.permissions:
+                    if self._is_rule_expired(permission, now):
+                        continue
+                    rule_val = permission.get("rule")
+                    if not isinstance(rule_val, str):
+                        continue
+                    rule_lower = rule_val.lower()
+                    rule_type = permission.get("rule_type")
                     if (
-                        permission["rule_type"] == "command"
-                        and permission["rule"] == command
-                        or permission["rule_type"] == "module"
-                        and permission["rule"] == command
+                        rule_type == "command"
+                        and rule_lower == effective_cmd
+                        or rule_type == "module"
+                        and rule_lower in module_names
                     ):
                         return True
 
         for info in self._tsec_user:
-            if info["target"] == user_id and (
-                info["rule_type"] == "command"
-                and info["rule"] == command
-                or info["rule_type"] == "module"
-                and command in self._client.loader.commands
-                and info["rule"]
-                == self._client.loader.commands[command].__qualname__.split(".")[0]
-            ):
-                return True
+            if info["target"] == user_id:
+                if self._is_rule_expired(info, now):
+                    continue
+                rule_val = info.get("rule")
+                if not isinstance(rule_val, str):
+                    continue
+                rule_lower = rule_val.lower()
+                rule_type = info.get("rule_type")
+                if (
+                    rule_type == "command"
+                    and rule_lower == effective_cmd
+                    or rule_type == "module"
+                    and rule_lower in module_names
+                ):
+                    return True
 
         return False
 
@@ -578,9 +892,11 @@ class SecurityManager:
             return False
 
         if message is None:  # In case of checking inline query security map
-            return self._check_tsec_inline(user_id, inline_cmd) or bool(
-                config & EVERYONE
-            )
+            return self._check_tsec_inline(
+                user_id,
+                inline_cmd,
+                func=func if callable(func) else None,
+            ) or bool(config & EVERYONE)
 
         try:
             chat = utils.get_chat_id(message)
@@ -588,15 +904,17 @@ class SecurityManager:
             chat = None
 
         try:
-            cmd = message.raw_text[1:].split()[0].strip()
-            if usernames:
-                for username in usernames:
-                    cmd = cmd.replace(f"@{username}", "")
+            cmd = self._extract_command(message, user_id=user_id, usernames=usernames)
         except Exception:
-            cmd = None
+            cmd = ""
 
         if callable(func):
-            command = self._client.loader.find_alias(cmd, include_legacy=True) or cmd
+            command_lower, _ = (
+                self._resolve_command_target(cmd) if cmd else (None, [])
+            )
+            command = command_lower
+            module_names = self._handler_module_names(func)
+            now = time.time()
 
             # These loops contain no awaits: in the single-threaded event
             # loop nothing can mutate the structures mid-iteration (all
@@ -606,52 +924,79 @@ class SecurityManager:
             for info in self._sgroups.values():
                 if user_id in info.users:
                     for permission in info.permissions:
+                        if self._is_rule_expired(permission, now):
+                            continue
+                        rule_val = permission.get("rule")
+                        if not isinstance(rule_val, str):
+                            continue
+                        rule_lower = rule_val.lower()
                         if (
-                            permission["rule_type"] == "command"
-                            and permission["rule"] == command
+                            permission.get("rule_type") == "command"
+                            and command_lower is not None
+                            and rule_lower == command_lower
                         ):
                             logger.debug("sgroup match for %s", command)
                             return True
 
                         if (
-                            permission["rule_type"] == "module"
-                            and permission["rule"] == func.__self__.__class__.__name__
+                            permission.get("rule_type") == "module"
+                            and rule_lower in module_names
                         ):
                             logger.debug(
-                                "sgroup match for %s", func.__self__.__class__.__name__
+                                "sgroup match for %s", rule_val
                             )
                             return True
 
             for info in self._tsec_user:
                 if info["target"] == user_id:
-                    if info["rule_type"] == "command" and info["rule"] == command:
+                    if self._is_rule_expired(info, now):
+                        continue
+                    rule_val = info.get("rule")
+                    if not isinstance(rule_val, str):
+                        continue
+                    rule_lower = rule_val.lower()
+                    if (
+                        info.get("rule_type") == "command"
+                        and command_lower is not None
+                        and rule_lower == command_lower
+                    ):
                         logger.debug("tsec match for user %s", command)
                         return True
 
                     if (
-                        info["rule_type"] == "module"
-                        and info["rule"] == func.__self__.__class__.__name__
+                        info.get("rule_type") == "module"
+                        and rule_lower in module_names
                     ):
                         logger.debug(
                             "tsec match for user %s",
-                            func.__self__.__class__.__name__,
+                            rule_val,
                         )
                         return True
 
             if chat:
                 for info in self._tsec_chat:
                     if info["target"] == chat:
-                        if info["rule_type"] == "command" and info["rule"] == command:
+                        if self._is_rule_expired(info, now):
+                            continue
+                        rule_val = info.get("rule")
+                        if not isinstance(rule_val, str):
+                            continue
+                        rule_lower = rule_val.lower()
+                        if (
+                            info.get("rule_type") == "command"
+                            and command_lower is not None
+                            and rule_lower == command_lower
+                        ):
                             logger.debug("tsec match for %s", command)
                             return True
 
                         if (
-                            info["rule_type"] == "module"
-                            and info["rule"] == func.__self__.__class__.__name__
+                            info.get("rule_type") == "module"
+                            and rule_lower in module_names
                         ):
                             logger.debug(
                                 "tsec match for %s",
-                                func.__self__.__class__.__name__,
+                                rule_val,
                             )
                             return True
 

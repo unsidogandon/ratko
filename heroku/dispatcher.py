@@ -16,11 +16,13 @@ import asyncio
 import collections
 import contextlib
 import copy
+import datetime
 import html
 import logging
 from collections.abc import Callable
 import re
 import sys
+import time
 import traceback
 from types import FunctionType, SimpleNamespace
 
@@ -42,6 +44,7 @@ from .types import (
 logger = logging.getLogger(__name__)
 
 MESSAGE_STATES_LIMIT = 1000
+_REACTION_EDIT_WINDOW = 10.0
 
 # Keys for layout switch
 _LAYOUT_TRANSLATION = str.maketrans(
@@ -283,8 +286,6 @@ class CommandDispatcher:
             self._ratelimit_storage_user[message.sender_id] = user
             if user > self._ratelimit_max_user:
                 ret = False
-            else:
-                self._ratelimit_storage_chat[message.chat_id] = chat
 
             _decrement_ratelimit(
                 self._ratelimit_max_user * severity,
@@ -298,6 +299,7 @@ class CommandDispatcher:
             )
 
         chat += severity
+        self._ratelimit_storage_chat[message.chat_id] = chat
 
         if chat > self._ratelimit_max_chat:
             ret = False
@@ -450,7 +452,27 @@ class CommandDispatcher:
         message = event.message
         state = self._message_states.get((utils.get_chat_id(message), message.id))
         if state is None:
-            return True
+            edit_date = getattr(event, "edit_date", None)
+            if edit_date is None:
+                edit_date = getattr(message, "edit_date", None)
+            if edit_date is None:
+                return True
+
+            if isinstance(edit_date, datetime.datetime):
+                if edit_date.tzinfo is None:
+                    edit_ts = edit_date.replace(
+                        tzinfo=datetime.timezone.utc
+                    ).timestamp()
+                else:
+                    edit_ts = edit_date.timestamp()
+            elif isinstance(edit_date, (int, float)) and not isinstance(
+                edit_date, bool
+            ):
+                edit_ts = float(edit_date)
+            else:
+                return True
+
+            return abs(time.time() - edit_ts) > _REACTION_EDIT_WINDOW
 
         return state == hash(message.message)
 
@@ -653,12 +675,46 @@ class CommandDispatcher:
             f"heroku.modules.command_conflicts.{key}"
         )
 
+    def _conflict_allowed_users(self, event) -> set[int]:
+        sender_id = getattr(event, "sender_id", None)
+        chat_id = getattr(event, "chat_id", None)
+        if chat_id is None and hasattr(event, "message"):
+            chat_id = getattr(event.message, "chat_id", None)
+        is_private = bool(
+            getattr(event, "is_private", False)
+            or getattr(getattr(event, "message", None), "is_private", False)
+        )
+        is_channel_or_anon = (
+            sender_id is None
+            or (isinstance(sender_id, int) and sender_id <= 0)
+            or (not is_private and chat_id is not None and sender_id == chat_id)
+        )
+        if is_channel_or_anon:
+            allowed: set[int] = set()
+            tg_id = getattr(getattr(self, "_client", None), "tg_id", None)
+            if isinstance(tg_id, int):
+                allowed.add(tg_id)
+            for uid in getattr(getattr(self, "security", None), "owner", None) or ():
+                if isinstance(uid, int):
+                    allowed.add(uid)
+            return allowed
+        return {sender_id} if isinstance(sender_id, int) else set()
+
     async def _choose_command(self, event, text, handlers):
-        state = {"author": event.sender_id, "used": False}
+        allowed = self._conflict_allowed_users(event)
+        state = {"author": event.sender_id, "allowed": allowed, "used": False}
         buttons = []
         for handler in handlers:
             module = handler.__self__
-            name = module.strings["name"]
+            cls_strings = getattr(module.__class__, "strings", None)
+            try:
+                name = module.strings["name"]
+            except (KeyError, TypeError, AttributeError):
+                name = (
+                    (cls_strings.get("name") if isinstance(cls_strings, dict) else None)
+                    or getattr(module, "name", None)
+                    or module.__class__.__name__
+                )
             buttons.append(
                 [
                     {
@@ -678,7 +734,7 @@ class CommandDispatcher:
                 reply_to=event.message.id,
                 reply_markup=buttons,
                 force_me=True,
-                always_allow=[state["author"]],
+                always_allow=sorted(allowed),
                 ttl=120,
             )
         except Exception:
@@ -688,7 +744,25 @@ class CommandDispatcher:
             await utils.answer(event.message, self._conflict_text("failed"))
 
     async def _run_chosen_command(self, call, event, handler, state):
-        if call.from_user.id != state["author"]:
+        allowed = state.get("allowed")
+        if allowed is None:
+            author = state.get("author")
+            chat_id = getattr(event, "chat_id", None)
+            if chat_id is None and hasattr(event, "message"):
+                chat_id = getattr(event.message, "chat_id", None)
+            is_private = bool(
+                getattr(event, "is_private", False)
+                or getattr(getattr(event, "message", None), "is_private", False)
+            )
+            if (
+                isinstance(author, int)
+                and author > 0
+                and (is_private or chat_id is None or author != chat_id)
+            ):
+                allowed = {author}
+            else:
+                allowed = self._conflict_allowed_users(event)
+        if call.from_user.id not in allowed:
             await call.answer(self._conflict_text("denied"), show_alert=True)
             return
         if state["used"]:
@@ -939,7 +1013,14 @@ class CommandDispatcher:
                     continue
 
             if bl and is_message:
-                mod_rules = bl.get(str(func.__self__.__class__.strings["name"]))
+                mod = func.__self__
+                cls_strings = getattr(mod.__class__, "strings", None)
+                mod_name = (
+                    (cls_strings.get("name") if isinstance(cls_strings, dict) else None)
+                    or getattr(mod, "name", None)
+                    or mod.__class__.__name__
+                )
+                mod_rules = bl.get(str(mod_name))
                 if mod_rules is not None and (
                     "*" in mod_rules
                     or chat_id in mod_rules

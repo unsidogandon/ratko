@@ -39,11 +39,18 @@ class HerokuSettingsMod(loader.Module):
 
     strings = {"name": "RatkoSettings"}
 
+    @staticmethod
+    def _watcher_mod_name(watcher) -> str:
+        mod = watcher.__self__
+        cls_strings = getattr(mod.__class__, "strings", None)
+        name = cls_strings.get("name") if isinstance(cls_strings, dict) else None
+        return str(name or getattr(mod, "name", None) or mod.__class__.__name__)
+
     def get_watchers(self) -> tuple:
         return [
-            str(watcher.__self__.__class__.strings["name"])
+            self._watcher_mod_name(watcher)
             for watcher in self.allmodules.watchers
-            if watcher.__self__.__class__.strings is not None
+            if getattr(watcher, "__self__", None) is not None
         ], self._db.get(main.__name__, "disabled_watchers", {})
 
     @loader.command()

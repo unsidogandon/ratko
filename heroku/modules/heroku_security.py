@@ -12,6 +12,7 @@
 
 import contextlib
 import datetime
+import math
 import re
 import time
 import typing
@@ -280,12 +281,26 @@ class HerokuSecurityMod(loader.Module):
 
     @loader.command()
     async def sgroups(self, message: Message):
+        sec = getattr(
+            getattr(getattr(self, "_client", None), "dispatcher", None),
+            "security",
+            None,
+        )
+        if sec is not None and callable(getattr(sec, "_reload_rights", None)):
+            sec._reload_rights(force=True)
+        now = time.time()
         await utils.answer(
             message,
             self.strings["sgroups_list"].format(
                 "\n".join(
                     self.strings["sgroup_li"].format(
-                        group.name, len(group.users), len(group.permissions)
+                        group.name,
+                        len(group.users),
+                        sum(
+                            1
+                            for rule in group.permissions
+                            if not security.SecurityManager._is_rule_expired(rule, now)
+                        ),
                     )
                     for group in self._sgroups.values()
                 )
@@ -298,9 +313,24 @@ class HerokuSecurityMod(loader.Module):
             await utils.answer(message, self.strings["no_args"])
             return
 
+        sec = getattr(
+            getattr(getattr(self, "_client", None), "dispatcher", None),
+            "security",
+            None,
+        )
+        if sec is not None and callable(getattr(sec, "_reload_rights", None)):
+            sec._reload_rights(force=True)
+
         if not (group := self._sgroups.get(args)):
             await utils.answer(message, self.strings["sgroup_not_found"].format(args))
             return
+
+        now = time.time()
+        active_permissions = [
+            rule
+            for rule in group.permissions
+            if not security.SecurityManager._is_rule_expired(rule, now)
+        ]
 
         await utils.answer(
             message,
@@ -338,16 +368,16 @@ class HerokuSecurityMod(loader.Module):
                                     (
                                         self.strings["until"]
                                         + " "
-                                        + self._convert_time_abs(rule["expires"])
+                                        + self._convert_time_abs(rule.get("expires"))
                                     )
-                                    if rule["expires"]
+                                    if rule.get("expires")
                                     else self.strings["forever"]
                                 ),
                             )
-                            for rule in group.permissions
+                            for rule in active_permissions
                         )
                     )
-                    if group.permissions
+                    if active_permissions
                     else self.strings["no_permissions"]
                 ),
             ),
@@ -882,18 +912,27 @@ class HerokuSecurityMod(loader.Module):
         await utils.answer(message, self.strings["no_target"])
         return None
 
-    def _convert_time_abs(self, timestamp: int) -> str:
-        return (
-            self.strings["forever"]
-            if not timestamp
-            else datetime.datetime.fromtimestamp(timestamp).strftime(
+    def _convert_time_abs(self, timestamp: int | float | None) -> str:
+        if timestamp is None or timestamp is False or timestamp == 0:
+            return self.strings["forever"]
+        if (
+            not isinstance(timestamp, (int, float))
+            or isinstance(timestamp, bool)
+            or not math.isfinite(timestamp)
+        ):
+            return f"0 {self.strings['seconds']}"
+        try:
+            return datetime.datetime.fromtimestamp(timestamp).strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
-        )
+        except (OverflowError, OSError, ValueError):
+            return f"0 {self.strings['seconds']}"
 
     def _convert_time(self, duration: int) -> str:
-        if not duration or duration < 0:
+        if not duration:
             return self.strings["forever"]
+        if duration < 0:
+            return f"0 {self.strings['seconds']}"
 
         parts = []
         for size, unit in (
@@ -914,6 +953,20 @@ class HerokuSecurityMod(loader.Module):
                 break
 
         return " ".join(parts)
+
+    def _format_rule_expiry(self, rule: dict, now: float) -> str:
+        expires = rule.get("expires") if isinstance(rule, dict) else None
+        if expires is None or expires is False or expires == 0:
+            return self.strings["forever"]
+        if (
+            not isinstance(expires, (int, float))
+            or isinstance(expires, bool)
+            or not math.isfinite(expires)
+        ):
+            return f"0 {self.strings['seconds']}"
+        if expires <= now:
+            return f"0 {self.strings['seconds']}"
+        return self._convert_time(max(1, int(expires - now)))
 
     async def _add_rule(
         self,
@@ -939,6 +992,7 @@ class HerokuSecurityMod(loader.Module):
                     "entity_url": "",
                 }
             )
+            self._sgroups[target] = group
             self._reload_sgroups()
         else:
             self._client.dispatcher.security.add_rule(
@@ -1323,6 +1377,7 @@ class HerokuSecurityMod(loader.Module):
                 )
                 return
 
+            self._sgroups[group.name] = group
             self._reload_sgroups()
 
             await utils.answer(
@@ -1447,6 +1502,14 @@ class HerokuSecurityMod(loader.Module):
     @loader.command()
     async def tsec(self, message: Message):
         if not (args := utils.get_args(message)):
+            sec = getattr(
+                getattr(getattr(self, "_client", None), "dispatcher", None),
+                "security",
+                None,
+            )
+            if sec is not None and callable(getattr(sec, "_reload_rights", None)):
+                sec._reload_rights(force=True)
+            now = time.time()
 
             await utils.answer(
                 message,
@@ -1457,42 +1520,39 @@ class HerokuSecurityMod(loader.Module):
                             " href='{}'>{}</a> {} {} {}</b> <code>{}</code>".format(
                                 rule["entity_url"],
                                 utils.escape_html(rule["entity_name"]),
-                                self._convert_time(int(rule["expires"] - time.time())),
+                                self._format_rule_expiry(rule, now),
                                 self.strings["for"],
                                 self.strings[rule["rule_type"]],
                                 rule["rule"],
                             )
                             for rule in self._client.dispatcher.security.tsec_chat
+                            if not security.SecurityManager._is_rule_expired(rule, now)
                         ]
                         + [
                             "<tg-emoji emoji-id=6037122016849432064>👤</tg-emoji> <b><a"
                             " href='{}'>{}</a> {} {} {}</b> <code>{}</code>".format(
                                 rule["entity_url"],
                                 utils.escape_html(rule["entity_name"]),
-                                self._convert_time(int(rule["expires"] - time.time())),
+                                self._format_rule_expiry(rule, now),
                                 self.strings["for"],
                                 self.strings[rule["rule_type"]],
                                 rule["rule"],
                             )
                             for rule in self._client.dispatcher.security.tsec_user
+                            if not security.SecurityManager._is_rule_expired(rule, now)
                         ]
                         + [
-                            "\n".join(
-                                [
-                                    "<tg-emoji emoji-id=5870704313440932932>🔒</tg-emoji>"
-                                    " <code>{}</code> <b>{} {} {}</b> <code>{}</code>".format(
-                                        utils.escape_html(group.name),
-                                        self._convert_time(
-                                            int(rule["expires"] - time.time())
-                                        ),
-                                        self.strings["for"],
-                                        self.strings[rule["rule_type"]],
-                                        rule["rule"],
-                                    )
-                                    for rule in group.permissions
-                                ]
+                            "<tg-emoji emoji-id=5870704313440932932>🔒</tg-emoji>"
+                            " <code>{}</code> <b>{} {} {}</b> <code>{}</code>".format(
+                                utils.escape_html(group.name),
+                                self._format_rule_expiry(rule, now),
+                                self.strings["for"],
+                                self.strings[rule["rule_type"]],
+                                rule["rule"],
                             )
                             for group in self._sgroups.values()
+                            for rule in group.permissions
+                            if not security.SecurityManager._is_rule_expired(rule, now)
                         ]
                     )
                 ),

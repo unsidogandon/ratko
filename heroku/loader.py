@@ -301,6 +301,13 @@ IMPORT_PIP_ALIASES = {
     "pil": "Pillow",
     "herokutl": "herokutl",
     "markdown_it": "markdown-it-py",
+    "yaml": "PyYAML",
+    "cv2": "opencv-python",
+    "dateutil": "python-dateutil",
+    "dotenv": "python-dotenv",
+    "jwt": "PyJWT",
+    "git": "GitPython",
+    "bs4": "beautifulsoup4",
 }
 
 INTERNAL_IMPORT_PACKAGES = frozenset(
@@ -345,18 +352,23 @@ _GET_NAME = attrgetter("name")
 def patched_import(name: str, *args, **kwargs):
     if not name.startswith(_REWRITE_IMPORT_PREFIXES):
         return native_import(name, *args, **kwargs)
+    level = args[3] if len(args) >= 4 else kwargs.get("level", 0)
+    if level != 0:
+        return native_import(name, *args, **kwargs)
+    if name == "telethon" or name.startswith("telethon."):
+        target = "herokutl" + name[8:]
+    elif name == "hikkatl" or name.startswith("hikkatl."):
+        target = "herokutl" + name[7:]
+    elif name == "hikka" or name.startswith("hikka."):
+        target = "heroku" + name[5:]
+    else:
+        return native_import(name, *args, **kwargs)
     depth = _IMPORT_DEPTH.get()
     if depth > _MAX_IMPORT_DEPTH:
         return native_import(name, *args, **kwargs)
     token = _IMPORT_DEPTH.set(depth + 1)
     try:
-        if name.startswith("telethon"):
-            return native_import("herokutl" + name[8:], *args, **kwargs)
-        if name.startswith("hikkatl"):
-            return native_import("herokutl" + name[7:], *args, **kwargs)
-        if name.startswith("hikkalls"):
-            return native_import(name, *args, **kwargs)
-        return native_import("heroku" + name[5:], *args, **kwargs)
+        return native_import(target, *args, **kwargs)
     finally:
         _IMPORT_DEPTH.reset(token)
 
@@ -847,6 +859,7 @@ class Modules:
         # alias.lower() -> command name, mirroring self.commands iteration
         # order; rebuilt whenever the command table changes
         self._alias_index: dict[str, str] = {}
+        self._alias_handlers: dict[str, list[Command]] = {}
         # Set by register*/unregister* so _junk_collector rebuilds the
         # tables only when they were actually touched
         self._tables_dirty = False
@@ -1229,14 +1242,20 @@ class Modules:
                 else:
                     sys.modules[module_name] = previous_module
 
+        def _normalize_req_name(spec_str: str) -> str:
+            base = re.split(r"[<>=!~;@\[\s]", spec_str.strip(), maxsplit=1)[0]
+            return re.sub(r"[-_.]+", "-", base).lower()
+
         async def _exec_module():
-            attempted = False
+            attempted_declared = False
+            declared_names: set[str] = set()
+            attempted_missing: set[str] = set()
             while True:
                 try:
                     spec.loader.exec_module(module)
                     break
                 except ImportError as e:
-                    if not install_requires or not getattr(spec.loader, "data", None) or attempted:
+                    if not install_requires or not getattr(spec.loader, "data", None):
                         raise
 
                     exc_name = getattr(e, "name", None) or ""
@@ -1248,17 +1267,43 @@ class Modules:
                     if isinstance(data, bytes):
                         data = data.decode("utf-8", errors="ignore")
 
-                    requirements = parse_pip_requirements(data)
-                    if not requirements:
+                    declared_requirements = (
+                        parse_pip_requirements(data) if not attempted_declared else []
+                    )
+
+                    if declared_requirements:
+                        requirements = declared_requirements
+                        attempted_declared = True
+                        declared_names.update(
+                            _normalize_req_name(req) for req in declared_requirements
+                        )
+                    else:
+                        missing_req = resolve_missing_requirement(e)
+                        if not missing_req:
+                            raise
+                        missing_norm = _normalize_req_name(missing_req)
+                        covered_by_declared = (
+                            missing_norm in declared_names
+                            or any(
+                                d.startswith(missing_norm + "-")
+                                for d in declared_names
+                            )
+                        )
+                        if (
+                            covered_by_declared
+                            or missing_norm in attempted_missing
+                            or len(attempted_missing) >= 5
+                        ):
+                            raise
+                        attempted_missing.add(missing_norm)
+                        requirements = [missing_req]
+
+                    loader_mod = (
+                        self.lookup("LoaderMod") if hasattr(self, "lookup") else None
+                    )
+                    if not loader_mod:
                         raise
-
-                    missing_req = resolve_missing_requirement(e)
-                    if missing_req and missing_req.lower() not in {
-                        req.lower() for req in requirements
-                    }:
-                        requirements.append(missing_req)
-
-                    install_reqs = self.lookup("LoaderMod").install_requirements
+                    install_reqs = loader_mod.install_requirements
                     result = await (
                         install_reqs(requirements, force=True)
                         if _callable_accepts_kwarg(install_reqs, "force")
@@ -1269,8 +1314,6 @@ class Modules:
 
                     if not result:
                         raise
-
-                    attempted = True
 
         ret = None
         try:
@@ -1975,25 +2018,53 @@ class Modules:
             return True
 
     def _rebuild_alias_index(self) -> None:
-        """Rebuild the alias lookup index from the current command table.
+        """Rebuild the alias lookup index from all registered command handlers.
 
-        Mirrors the former find_alias linear scan exactly: first command
-        in self.commands iteration order wins for a given alias.
+        Scans all handlers in self._command_handlers (falling back to
+        self.commands) so decorator aliases on shadowed commands are
+        preserved, while keeping first-registered command precedence and
+        tracking the exact handler(s) that declared each decorator alias.
         """
         from types import MethodType
 
         alias_index = {}
-        for command_name, _command in self.commands.items():
-            if type(_command) is MethodType:
-                _command = _command.__func__
+        alias_handlers = {}
+        command_handlers = getattr(self, "_command_handlers", None) or {}
+        seen_commands = set()
+
+        def _index_handler(command_name: str, handler) -> None:
+            _command = handler.__func__ if type(handler) is MethodType else handler
             aliases = getattr(_command, "aliases", None) or []
             if not aliases and getattr(_command, "alias", None):
                 aliases = [_command.alias]
 
             for _alias in aliases:
-                alias_index.setdefault(_alias.lower(), command_name)
+                alias_lower = _alias.lower()
+                owner_cmd = alias_index.setdefault(alias_lower, command_name)
+                if owner_cmd == command_name:
+                    bucket = alias_handlers.setdefault(alias_lower, [])
+                    if handler not in bucket:
+                        bucket.append(handler)
+
+        for command_name, default_cmd in self.commands.items():
+            seen_commands.add(command_name)
+            handlers = command_handlers.get(command_name)
+            if not handlers:
+                handlers = (default_cmd,)
+            elif default_cmd not in handlers:
+                handlers = (*handlers, default_cmd)
+
+            for handler in handlers:
+                _index_handler(command_name, handler)
+
+        for command_name, handlers in command_handlers.items():
+            if command_name in seen_commands or not handlers:
+                continue
+            for handler in handlers:
+                _index_handler(command_name, handler)
 
         self._alias_index = alias_index
+        self._alias_handlers = alias_handlers
 
     def find_alias(
         self,
@@ -2021,10 +2092,11 @@ class Modules:
 
     def dispatch_candidates(self, _command: str):
         """Dispatch command to all modules, which provide it"""
-        for text in (
-            _command,
-            self.aliases.get(_command.lower()),
-            self.find_alias(_command),
+        lowered = _command.lower()
+        for source, text in (
+            ("direct", _command),
+            ("user_alias", self.aliases.get(lowered)),
+            ("decorator_alias", self.find_alias(_command)),
         ):
             if not isinstance(text, str) or not text:
                 continue
@@ -2034,6 +2106,12 @@ class Modules:
             name = parts[0].lower()
             if name not in self.commands:
                 continue
+            if source == "decorator_alias":
+                alias_handlers_map = getattr(self, "_alias_handlers", None)
+                if isinstance(alias_handlers_map, dict):
+                    specific = alias_handlers_map.get(lowered)
+                    if specific:
+                        return text, list(specific)
             handlers = self._command_handlers.get(name, [self.commands[name]])
             return text, handlers
         return _command, []

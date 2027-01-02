@@ -673,20 +673,16 @@ class Module:
 
         code = await utils.run_sync(fetch_text, url)
 
-        if re.search(r"# ?scope: ?heroku_min", code):
-            ver = tuple(
-                map(
-                    int,
-                    re.search(r"# ?scope: ?heroku_min ((\d+\.){2}\d+)", code)[1].split(
-                        "."
-                    ),
-                )
-            )
+        if ver_match := re.search(
+            r"#[ \t]*scope:[ \t]*heroku_min[ \t]+(\d+(?:\.\d+)+)", code
+        ):
+            ver_parts = tuple(map(int, ver_match.group(1).split(".")))
+            ver = (*ver_parts, 0) if len(ver_parts) == 2 else ver_parts
 
             if version.__version__ < ver:
                 _raise(
                     RuntimeError(
-                        f"Library requires Ratko version {'{}.{}.{}'.format(*ver)}+"
+                        f"Library requires Ratko version {'.'.join(map(str, ver))}+"
                     )
                 )
 
@@ -721,6 +717,13 @@ class Module:
             if not requirements or _did_requirements:
                 _raise(e)
 
+            is_venv = (
+                sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+                or hasattr(sys, "real_prefix")
+                or "VIRTUAL_ENV" in os.environ
+            )
+            need_user_flag = USER_INSTALL and not is_venv
+
             utils.ensure_child_watcher()
             pip = await asyncio.create_subprocess_exec(
                 sys.executable,
@@ -731,7 +734,7 @@ class Module:
                 "-q",
                 "--disable-pip-version-check",
                 "--no-warn-script-location",
-                *["--user"] if USER_INSTALL else [],
+                *(["--user"] if need_user_flag else []),
                 *requirements,
             )
 
@@ -747,14 +750,18 @@ class Module:
 
             return await self.import_lib(**kwargs)  # Try again
 
-        lib_obj = next(
-            (
-                value()
-                for value in vars(instance).values()
-                if inspect.isclass(value) and issubclass(value, Library)
-            ),
-            None,
+        lib_classes = [
+            value
+            for value in vars(instance).values()
+            if inspect.isclass(value)
+            and value is not Library
+            and issubclass(value, Library)
+        ]
+        lib_cls = next(
+            (value for value in lib_classes if value.__module__ == module),
+            lib_classes[0] if lib_classes else None,
         )
+        lib_obj = lib_cls() if lib_cls is not None else None
 
         if not lib_obj:
             _raise(ImportError("Invalid library. No class found"))
@@ -772,12 +779,27 @@ class Module:
         lib_obj.allmodules = self.allmodules
         lib_obj.internal_init()
 
+        new_ver = getattr(lib_obj, "version", None)
+        new_is_tuple = isinstance(new_ver, tuple)
         for old_lib in self.allmodules.libraries:
-            if old_lib.name == lib_obj.name and (
-                not isinstance(getattr(old_lib, "version", None), tuple)
-                and not isinstance(getattr(lib_obj, "version", None), tuple)
-                or old_lib.version >= lib_obj.version
-            ):
+            if old_lib.name != lib_obj.name:
+                continue
+            old_ver = getattr(old_lib, "version", None)
+            old_is_tuple = isinstance(old_ver, tuple)
+            if not old_is_tuple and not new_is_tuple:
+                use_existing = True
+            elif old_is_tuple and not new_is_tuple:
+                use_existing = True
+            elif not old_is_tuple and new_is_tuple:
+                use_existing = False
+            else:
+                try:
+                    use_existing = old_ver >= new_ver
+                except TypeError:
+                    use_existing = tuple(str(p) for p in old_ver) >= tuple(
+                        str(p) for p in new_ver
+                    )
+            if use_existing:
                 logger.debug("Using existing instance of library %s", old_lib.name)
                 return old_lib
 
