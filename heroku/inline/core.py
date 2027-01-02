@@ -14,6 +14,7 @@
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import sqlite3
@@ -58,7 +59,12 @@ from herokutl.utils import get_display_name
 
 from .. import main, utils
 from ..database import Database
-from ..types import InlineDownError
+from ..types import (
+    InlineDownError,
+    _get_module_owner,
+    _is_module_unloading,
+    _run_managed_module_coro,
+)
 from ..tl_cache import CustomTelegramClient
 from ..translations import Translator
 from .bot_pm import BotPM
@@ -235,7 +241,9 @@ class InlineManager(
         )
         self._register_bot_handler(self._message_handler, events.NewMessage())
 
-        for handler_id, (update_type, handler) in self._bot_update_handlers.items():
+        for handler_id, (update_type, handler) in tuple(
+            self._bot_update_handlers.items()
+        ):
             self._attach_custom_handler(handler_id, update_type, handler)
 
     def _cleanup_stale_bot_sessions(self, bot_uid: str):
@@ -665,8 +673,22 @@ class InlineManager(
         if not builder_factory or not self._bot_client:
             return
 
+        old_ref = self._bot_handler_refs.pop(handler_id, None)
+        if old_ref is not None:
+            self._bot_client.remove_event_handler(*old_ref)
+
         event_builder = builder_factory()
-        self._register_bot_handler(handler, event_builder, handler_id=handler_id)
+        owner = _get_module_owner(handler)
+
+        @functools.wraps(handler)
+        async def _managed_bot_update_handler(event):
+            if _is_module_unloading(owner):
+                return
+            await _run_managed_module_coro(owner, handler(event))
+
+        self._register_bot_handler(
+            _managed_bot_update_handler, event_builder, handler_id=handler_id
+        )
 
     def register_bot_update_handler(
         self,

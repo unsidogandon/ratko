@@ -16,6 +16,7 @@ import asyncio
 import collections
 import contextlib
 import copy
+import functools
 import hashlib
 import importlib
 import importlib.machinery
@@ -88,6 +89,117 @@ logger = logging.getLogger(__name__)
 JSONSerializable = typing.Union[str, int, float, bool, list, dict, None]
 ListLike = typing.Union[list, set, tuple]
 Command = typing.Callable[..., typing.Awaitable[typing.Any]]
+
+
+def _get_callable_owner(func: typing.Any) -> typing.Any:
+    """Unwrap functools.partial layers and return the bound owner (__self__), if any."""
+    while isinstance(func, functools.partial):
+        func = func.func
+    if func is None:
+        return None
+    if type(func).__module__.startswith("unittest.mock"):
+        return func.__dict__.get("__self__")
+    return getattr(func, "__self__", None)
+
+
+def _get_module_owner(func: typing.Any) -> typing.Any:
+    """Return the bound module-like owner of a callable, excluding InlineManager units and classes."""
+    owner = _get_callable_owner(func)
+    if owner is None or isinstance(owner, (InlineUnit, type)):
+        return None
+    return owner
+
+
+def _is_module_unloading(module: typing.Any) -> bool:
+    """Return True only when module is explicitly marked as unloading."""
+    return module is not None and getattr(module, "_unloading", False) is True
+
+
+def _spawn_managed_module_task(
+    module: typing.Any,
+    coro: typing.Awaitable[typing.Any],
+    *,
+    name: str | None = None,
+) -> asyncio.Task | None:
+    """Start a task tracked in ``module._managed_tasks`` unless ``module`` is unloading."""
+    if _is_module_unloading(module):
+        if inspect.iscoroutine(coro):
+            coro.close()
+        return None
+
+    if not inspect.iscoroutine(coro):
+        async def _await_wrapper(awaitable):
+            return await awaitable
+
+        coro = _await_wrapper(coro)
+
+    try:
+        task = asyncio.create_task(coro, name=name)
+    except RuntimeError:
+        task = asyncio.ensure_future(coro)
+
+    if module is not None:
+        managed = None
+        try:
+            candidate = module.__dict__.get("_managed_tasks")
+            if isinstance(candidate, set):
+                managed = candidate
+            elif candidate is None:
+                managed = set()
+                module._managed_tasks = managed
+        except (AttributeError, TypeError):
+            candidate = getattr(module, "_managed_tasks", None)
+            if isinstance(candidate, set):
+                managed = candidate
+        if managed is not None:
+            managed.add(task)
+            task.add_done_callback(managed.discard)
+
+    return task
+
+
+async def _run_managed_module_coro(
+    module: typing.Any,
+    coro: typing.Awaitable[typing.Any],
+) -> typing.Any:
+    """Run ``coro`` inside a managed module task so unload cancels it without aborting dispatchers."""
+    if _is_module_unloading(module):
+        if inspect.iscoroutine(coro):
+            coro.close()
+        return None
+    if module is None:
+        return await coro
+
+    task = _spawn_managed_module_task(module, coro)
+    if task is None:
+        return None
+
+    waiter = asyncio.get_running_loop().create_future()
+
+    def _on_task_done(_task):
+        if not waiter.done():
+            waiter.set_result(None)
+
+    task.add_done_callback(_on_task_done)
+    try:
+        await waiter
+    except asyncio.CancelledError:
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception(
+                "Managed task %s raised during outer cancellation cleanup",
+                task,
+            )
+        raise
+
+    if task.cancelled():
+        return None
+    return task.result()
 
 # Persistent bytecode cache for StringLoader. Module sources are
 # re-executed on every boot, and compiling the largest ones (up to
@@ -1064,8 +1176,18 @@ class ConfigValue:
         object.__setattr__(self, key, value)
 
         if key == "value" and not ignore_validation and callable(self.on_change):
+            owner = _get_callable_owner(self.on_change)
+            if _is_module_unloading(owner):
+                return
             if inspect.iscoroutinefunction(self.on_change):
-                asyncio.ensure_future(wrap(self.on_change))
+                if owner is not None and (
+                    isinstance(owner, Module)
+                    or hasattr(owner, "_managed_tasks")
+                    or hasattr(owner, "_unloading")
+                ):
+                    _spawn_managed_module_task(owner, wrap(self.on_change))
+                else:
+                    asyncio.ensure_future(wrap(self.on_change))
             else:
                 syncwrap(self.on_change)
 

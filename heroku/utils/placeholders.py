@@ -55,16 +55,29 @@ async def get_placeholders(data, custom_message):
     return data
 
 
-def unregister_placeholders(module_name: str) -> int:
+_DEFAULT_COMMAND_EMOJI = "<tg-emoji emoji-id=5197195523794157505>▫️</tg-emoji>"
+
+
+def unregister_placeholders(module_name: str | typing.Any) -> bool:
     """
-    Removes placeholders by module_name
+    Removes placeholders by module_name or module instance
     """
     placeholders_to_remove = []
-    for placeholder_name, placeholder_data in custom_placeholders.items():
-        if placeholder_data.get("module_name") == module_name:
-            placeholders_to_remove.append(placeholder_name)
+    is_str = isinstance(module_name, str)
+    for placeholder_name, placeholder_data in list(custom_placeholders.items()):
+        if is_str:
+            if placeholder_data.get("module_name") == module_name:
+                placeholders_to_remove.append(placeholder_name)
+        else:
+            inst = placeholder_data.get("module_instance")
+            if inst is module_name or (
+                inst is None
+                and placeholder_data.get("module_name")
+                == module_name.__class__.__name__
+            ):
+                placeholders_to_remove.append(placeholder_name)
     for placeholder_name in placeholders_to_remove:
-        del custom_placeholders[placeholder_name]
+        custom_placeholders.pop(placeholder_name, None)
     return True
 
 
@@ -98,19 +111,27 @@ def help_placeholders(module_name, self):
     """
     Return placeholders list for help
     """
+    db = getattr(self, "db", None) or getattr(self, "_db", None)
+    help_cfg = db.get("Help", "__config__", None) if db is not None else None
+    emoji = (
+        help_cfg.get("command_emoji")
+        if isinstance(help_cfg, dict)
+        else None
+    )
+    if not emoji:
+        mod_cfg = getattr(self, "config", None)
+        if isinstance(mod_cfg, dict):
+            emoji = mod_cfg.get("command_emoji")
+    emoji = str(emoji) if emoji else _DEFAULT_COMMAND_EMOJI
+
     result = []
-    for placeholder_name, placeholder_data in custom_placeholders.items():
+    for placeholder_name, placeholder_data in list(custom_placeholders.items()):
         if placeholder_data.get("module_name") == module_name:
-            if placeholder_data.get("description") is not None:
-                result.append(
-                    self.db.get("Help", "__config__", None).get("command_emoji")
-                    + f" {{{placeholder_name}}} - {placeholder_data.get('description')}"
-                )
+            description = placeholder_data.get("description")
+            if description is not None:
+                result.append(f"{emoji} {{{placeholder_name}}} - {description}")
             else:
-                result.append(
-                    self.db.get("Help", "__config__", None).get("command_emoji")
-                    + f" {{{placeholder_name}}} - No docs"
-                )
+                result.append(f"{emoji} {{{placeholder_name}}} - No docs")
     return result
 
 

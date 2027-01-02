@@ -1433,6 +1433,15 @@ class LoaderMod(loader.Module):
                             ):
                                 skipped_core = True
                                 continue
+                            save_cfg = getattr(loader, "save_module_config", None)
+                            if callable(save_cfg):
+                                try:
+                                    save_cfg(old_mod)
+                                except Exception:
+                                    logger.exception(
+                                        "Failed to save settings for renamed module %s",
+                                        old_name,
+                                    )
                             if old_mod in self.allmodules.modules:
                                 self.allmodules.modules.remove(old_mod)
                             if hasattr(self.allmodules, "_lookup_cache"):
@@ -1824,7 +1833,11 @@ class LoaderMod(loader.Module):
 
                     errors.append(f"<code>{module}</code> — {status}")
                 else:
-                    success.append(f"<code>{module}</code>")
+                    success.append(
+                        f"<code>{module}</code> (⚠️)"
+                        if "⚠️" in status
+                        else f"<code>{module}</code>"
+                    )
 
             if success:
                 msg += self.strings["modules_unloaded"].format(
@@ -1897,10 +1910,26 @@ class LoaderMod(loader.Module):
         if instance and issubclass(instance.__class__, loader.Library):
             return self.strings["cannot_unload_lib"]
 
+        timed_out: list[str] = []
+        unload_kwargs = {}
+        if loader._callable_accepts_kwarg(
+            self.allmodules.unload_module, "timed_out"
+        ):
+            unload_kwargs["timed_out"] = timed_out
+        if loader._callable_accepts_kwarg(
+            self.allmodules.unload_module, "save_config"
+        ):
+            unload_kwargs["save_config"] = not force
+
         try:
-            worked = await self.allmodules.unload_module(module)
+            worked = await self.allmodules.unload_module(module, **unload_kwargs)
         except CoreUnloadError:
             return self.strings["unload_core"].format(module)
+
+        if "timed_out" not in unload_kwargs:
+            raw_timed_out = getattr(self.allmodules, "_last_unload_timed_out", ())
+            if isinstance(raw_timed_out, (list, tuple, set)):
+                timed_out.extend(raw_timed_out)
 
         if not self.allmodules.secure_boot:
             self.set(
@@ -1912,16 +1941,22 @@ class LoaderMod(loader.Module):
                 },
             )
 
-        msg = (
-            self.strings["unloaded"].format(
-                "<tg-emoji emoji-id=5784993237412351403>✅</tg-emoji>",
-                ", ".join(
-                    [(mod[:-3] if mod.endswith("Mod") else mod) for mod in worked]
-                ),
+        if worked:
+            unloaded_names = ", ".join(
+                [(mod[:-3] if mod.endswith("Mod") else mod) for mod in worked]
             )
-            if worked
-            else self.strings["not_unloaded"]
-        )
+            if timed_out:
+                msg = self.strings["unloaded_timeout"].format(
+                    "<tg-emoji emoji-id=5355133243773435190>⚠️</tg-emoji>",
+                    unloaded_names,
+                )
+            else:
+                msg = self.strings["unloaded"].format(
+                    "<tg-emoji emoji-id=5784993237412351403>✅</tg-emoji>",
+                    unloaded_names,
+                )
+        else:
+            msg = self.strings["not_unloaded"]
         for mod_name in worked:
             utils.unregister_placeholders(mod_name)
 

@@ -779,6 +779,9 @@ class Modules:
         self._command_handlers = {}
         self.inline_handlers = {}
         self.callback_handlers = {}
+        self._inline_handler_owners: dict[str, Module] = {}
+        self._callback_handler_owners: dict[str, Module] = {}
+        self._last_unload_timed_out: list[str] = []
         self.aliases = {}
         self.modules: list["Module" | None] = []  # skipcq: PTC-W0052
         self.libraries = []
@@ -823,6 +826,8 @@ class Modules:
             command_handlers = {}
             inline_handlers = {}
             callback_handlers = {}
+            inline_handler_owners = {}
+            callback_handler_owners = {}
             watchers = []
             for module in self.modules:
                 if getattr(module, "_unloading", False) or not getattr(
@@ -832,14 +837,22 @@ class Modules:
                 for name, handler in module.heroku_commands.items():
                     commands[name.lower()] = handler
                     command_handlers.setdefault(name.lower(), []).append(handler)
-                inline_handlers.update(module.heroku_inline_handlers)
-                callback_handlers.update(module.heroku_callback_handlers)
+                for name, handler in module.heroku_inline_handlers.items():
+                    key = name.lower()
+                    inline_handlers[key] = handler
+                    inline_handler_owners[key] = module
+                for name, handler in module.heroku_callback_handlers.items():
+                    key = name.lower()
+                    callback_handlers[key] = handler
+                    callback_handler_owners[key] = module
                 watchers.extend(module.heroku_watchers.values())
 
             self.commands = commands
             self._command_handlers = command_handlers
             self.inline_handlers = inline_handlers
             self.callback_handlers = callback_handlers
+            self._inline_handler_owners = inline_handler_owners
+            self._callback_handler_owners = callback_handler_owners
             self.watchers = watchers
             self._rebuild_alias_index()
             self.inline._reset_reverse_lookup_cache()
@@ -1445,16 +1458,20 @@ class Modules:
             return
         self._tables_dirty = True
         self.inline._reset_reverse_lookup_cache()
+        inline_owners = self.__dict__.setdefault("_inline_handler_owners", {})
+        callback_owners = self.__dict__.setdefault("_callback_handler_owners", {})
+
+        def _owner_of(handler):
+            while isinstance(handler, partial):
+                handler = handler.func
+            return getattr(handler, "__self__", None)
+
         for name, func in instance.heroku_inline_handlers.copy().items():
-            if name.lower() in self.inline_handlers:
-                if (
-                    hasattr(func, "__self__")
-                    and hasattr(self.inline_handlers[name], "__self__")
-                    and (
-                        func.__self__.__class__.__name__
-                        != self.inline_handlers[name].__self__.__class__.__name__
-                    )
-                ):
+            key = name.lower()
+            if key in self.inline_handlers:
+                existing = self.inline_handlers[key]
+                existing_owner = inline_owners.get(key) or _owner_of(existing)
+                if existing_owner is not None and existing_owner is not instance:
                     logger.debug(
                         "Duplicate inline_handler %s of %s",
                         name,
@@ -1463,86 +1480,176 @@ class Modules:
 
                 logger.debug(
                     "Replacing inline_handler %s for %s",
-                    self.inline_handlers[name],
+                    existing,
                     instance.__class__.__name__,
                 )
 
-            self.inline_handlers.update({name.lower(): func})
+            self.inline_handlers[key] = func
+            inline_owners[key] = instance
 
         for name, func in instance.heroku_callback_handlers.copy().items():
-            if name.lower() in self.callback_handlers and (
-                hasattr(func, "__self__")
-                and hasattr(self.callback_handlers[name], "__self__")
-                and func.__self__.__class__.__name__
-                != self.callback_handlers[name].__self__.__class__.__name__
-            ):
-                logger.debug(
-                    "Duplicate callback_handler %s of %s",
-                    name,
-                    instance.__class__.__name__,
-                )
+            key = name.lower()
+            if key in self.callback_handlers:
+                existing = self.callback_handlers[key]
+                existing_owner = callback_owners.get(key) or _owner_of(existing)
+                if existing_owner is not None and existing_owner is not instance:
+                    logger.debug(
+                        "Duplicate callback_handler %s of %s",
+                        name,
+                        instance.__class__.__name__,
+                    )
 
-            self.callback_handlers.update({name.lower(): func})
+            self.callback_handlers[key] = func
+            callback_owners[key] = instance
 
     def unregister_inline_stuff(self, instance: Module, purpose: str):
         self._tables_dirty = True
         self.inline._reset_reverse_lookup_cache()
-        for name, func in instance.heroku_inline_handlers.copy().items():
-            if name.lower() in self.inline_handlers and (
-                hasattr(func, "__self__")
-                and hasattr(self.inline_handlers[name], "__self__")
-                and func.__self__.__class__.__name__
-                == self.inline_handlers[name].__self__.__class__.__name__
-            ):
-                del self.inline_handlers[name.lower()]
-                logger.debug(
-                    "Unregistered inline_handler %s of %s for %s",
-                    name,
-                    instance.__class__.__name__,
-                    purpose,
-                )
-
-        for name, func in instance.heroku_callback_handlers.copy().items():
-            if name.lower() in self.callback_handlers and (
-                hasattr(func, "__self__")
-                and hasattr(self.callback_handlers[name], "__self__")
-                and func.__self__.__class__.__name__
-                == self.callback_handlers[name].__self__.__class__.__name__
-            ):
-                del self.callback_handlers[name.lower()]
-                logger.debug(
-                    "Unregistered callback_handler %s of %s for %s",
-                    name,
-                    instance.__class__.__name__,
-                    purpose,
-                )
 
         def owned(handler):
             while isinstance(handler, partial):
                 handler = handler.func
             return getattr(handler, "__self__", None) is instance
 
-        for key, entry in list(getattr(self.inline, "_custom_map", {}).items()):
-            if owned(entry.get("handler")):
-                del self.inline._custom_map[key]
+        inline_owners = self.__dict__.setdefault("_inline_handler_owners", {})
+        callback_owners = self.__dict__.setdefault("_callback_handler_owners", {})
 
-        for unit in getattr(self.inline, "_units", {}).values():
-            unit["buttons"] = [
-                [
-                    button
-                    for button in row
-                    if not owned(button.get("callback"))
-                    and not owned(button.get("handler"))
-                ]
-                for row in unit.get("buttons", [])
-            ]
+        inst_inline = {
+            name.lower(): func
+            for name, func in instance.heroku_inline_handlers.copy().items()
+        }
+        for key, existing in list(self.inline_handlers.items()):
+            lowered = key.lower()
+            recorded_owner = inline_owners.get(key)
+            if recorded_owner is None:
+                recorded_owner = inline_owners.get(lowered)
+            if recorded_owner is not None:
+                should_remove = recorded_owner is instance
+            else:
+                should_remove = owned(existing) or (
+                    lowered in inst_inline and inst_inline[lowered] is existing
+                )
+            if should_remove:
+                del self.inline_handlers[key]
+                inline_owners.pop(key, None)
+                inline_owners.pop(lowered, None)
+                logger.debug(
+                    "Unregistered inline_handler %s of %s for %s",
+                    key,
+                    instance.__class__.__name__,
+                    purpose,
+                )
+
+        inst_callback = {
+            name.lower(): func
+            for name, func in instance.heroku_callback_handlers.copy().items()
+        }
+        for key, existing in list(self.callback_handlers.items()):
+            lowered = key.lower()
+            recorded_owner = callback_owners.get(key)
+            if recorded_owner is None:
+                recorded_owner = callback_owners.get(lowered)
+            if recorded_owner is not None:
+                should_remove = recorded_owner is instance
+            else:
+                should_remove = owned(existing) or (
+                    lowered in inst_callback and inst_callback[lowered] is existing
+                )
+            if should_remove:
+                del self.callback_handlers[key]
+                callback_owners.pop(key, None)
+                callback_owners.pop(lowered, None)
+                logger.debug(
+                    "Unregistered callback_handler %s of %s for %s",
+                    key,
+                    instance.__class__.__name__,
+                    purpose,
+                )
+
+        custom_map = getattr(self.inline, "_custom_map", {})
+        units = getattr(self.inline, "_units", {})
+        removed_unit_ids = set()
+        removed_callback_ids = set()
+
+        def _strip_buttons(rows):
+            cleaned = []
+            for row in rows:
+                if not isinstance(row, (list, tuple)):
+                    continue
+                kept_row = []
+                for button in row:
+                    if not isinstance(button, dict):
+                        kept_row.append(button)
+                        continue
+                    if owned(button.get("callback")) or owned(button.get("handler")):
+                        if cb_id := button.get("_callback_data"):
+                            removed_callback_ids.add(cb_id)
+                        continue
+                    kept_row.append(button)
+                if kept_row:
+                    cleaned.append(kept_row)
+            return cleaned
+
+        for unit_id, unit in list(units.items()):
+            if not isinstance(unit, dict):
+                continue
+
+            next_owned = owned(unit.get("next_handler"))
+            caption = unit.get("caption")
+            caption_owned = callable(caption) and owned(caption)
+
+            if next_owned or caption_owned:
+                unit["_unloading"] = True
+                unit.pop("slideshow", None)
+                slideshow_task = unit.pop("_slideshow_task", None)
+                if slideshow_task is not None and not slideshow_task.done():
+                    slideshow_task.cancel()
+                if unit.get("future") is not None:
+                    with contextlib.suppress(Exception):
+                        unit["future"].set()
+                for field in ("buttons", "custom_buttons"):
+                    for row in unit.get(field, []) or ():
+                        if not isinstance(row, (list, tuple)):
+                            continue
+                        for button in row:
+                            if isinstance(button, dict) and (
+                                cb_id := button.get("_callback_data")
+                            ):
+                                removed_callback_ids.add(cb_id)
+                units.pop(unit_id, None)
+                removed_unit_ids.add(unit_id)
+                continue
+
+            if "buttons" in unit:
+                unit["buttons"] = _strip_buttons(unit.get("buttons") or ())
+
+            if "custom_buttons" in unit:
+                cleaned_custom = _strip_buttons(unit.get("custom_buttons") or ())
+                if cleaned_custom:
+                    unit["custom_buttons"] = cleaned_custom
+                else:
+                    unit.pop("custom_buttons", None)
+
             if owned(unit.get("on_unload")):
-                unit.pop("on_unload")
+                unit.pop("on_unload", None)
+
+        for key, entry in list(custom_map.items()):
+            if (
+                key in removed_callback_ids
+                or (
+                    isinstance(entry, dict)
+                    and entry.get("unit_id") in removed_unit_ids
+                )
+                or (isinstance(entry, dict) and owned(entry.get("handler")))
+            ):
+                custom_map.pop(key, None)
 
         if invalidate := getattr(
             self.inline, "_invalidate_button_index", None
         ):
             invalidate()
+        elif hasattr(self.inline, "_callback_index"):
+            self.inline._callback_index = None
 
     def register_watchers(self, instance: Module):
         """Register watcher from instance"""
@@ -1992,9 +2099,17 @@ class Modules:
             name,
         )
 
-    async def unload_module(self, classname: str) -> list[str]:
+    async def unload_module(
+        self,
+        classname: str,
+        *,
+        timed_out: list[str] | None = None,
+        save_config: bool = True,
+    ) -> list[str]:
         """Remove module and all stuff from it"""
         worked = []
+        timed_out_mods: list[str] = []
+        self._last_unload_timed_out = timed_out_mods
 
         with contextlib.suppress(AttributeError):
             _heroku_client_id_logging_tag = copy.copy(self.client.tg_id)  # noqa: F841
@@ -2009,42 +2124,69 @@ class Modules:
                 ):
                     raise CoreUnloadError(module.__class__.__name__)
 
-                worked += [module.__class__.__name__]
-
                 name = module.__class__.__name__
+                if module not in self.modules:
+                    continue
+
+                if save_config:
+                    try:
+                        save_module_config(module)
+                    except Exception:
+                        logger.exception(
+                            "Failed to save settings for %s during unload",
+                            name,
+                        )
+
+                worked += [name]
+
                 path = os.path.join(
                     LOADED_MODULES_DIR,
                     f"{name}_{self.client.tg_id}.py",
                 )
 
                 if os.path.isfile(path):
-                    os.remove(path)
-                    logger.debug("Removed %s file at path %s", name, path)
+                    try:
+                        os.remove(path)
+                        logger.debug("Removed %s file at path %s", name, path)
+                    except FileNotFoundError:
+                        pass
 
                 logger.debug("Removing module %s for unload", module)
-                self.modules.remove(module)
+                if module in self.modules:
+                    self.modules.remove(module)
                 if hasattr(self, "_lookup_cache"):
                     del self._lookup_cache
 
-                await self._shutdown_module(module, "unload")
+                if await self._shutdown_module(module, "unload"):
+                    timed_out_mods.append(name)
+                    if timed_out is not None:
+                        timed_out.append(name)
 
         logger.debug("Worked: %s", worked)
         return worked
 
-    async def _shutdown_module(self, module: Module, purpose: str):
+    async def _shutdown_module(self, module: Module, purpose: str) -> bool:
         existing = getattr(module, "_shutdown_task", None)
         if existing is None:
             module._unloading = True
+            if unreg_ph := getattr(utils, "unregister_placeholders", None):
+                try:
+                    unreg_ph(module)
+                except Exception:
+                    logger.exception(
+                        "Unable to unregister placeholders for %s",
+                        module,
+                    )
             caller = asyncio.current_task()
             existing = asyncio.create_task(
                 self._finish_shutdown(module, purpose, caller)
             )
             module._shutdown_task = existing
-        await asyncio.shield(existing)
+        return bool(await asyncio.shield(existing))
 
-    async def _wait_module_tasks(self, tasks, module, phase):
+    async def _wait_module_tasks(self, tasks, module, phase) -> bool:
         if not tasks:
-            return
+            return False
         done, pending = await asyncio.wait(tasks, timeout=5)
         for task in done:
             if not task.cancelled():
@@ -2066,19 +2208,41 @@ class Modules:
                 phase,
                 len(pending),
             )
+            return True
+        return False
 
     @staticmethod
     def _consume_shutdown_result(task):
-        if not task.cancelled():
-            task.exception()
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            logger.error(
+                "Delayed shutdown task %s failed after timeout",
+                task,
+                exc_info=(type(error), error, error.__traceback__),
+            )
 
-    async def _finish_shutdown(self, module: Module, purpose: str, caller):
+    async def _finish_shutdown(self, module: Module, purpose: str, caller) -> bool:
         try:
-            await self._finish_shutdown_handlers(module, purpose, caller)
+            return bool(
+                await self._finish_shutdown_handlers(module, purpose, caller)
+            )
         finally:
             self._forget_module_namespace(module)
 
-    async def _finish_shutdown_handlers(self, module: Module, purpose: str, caller):
+    async def _finish_shutdown_handlers(
+        self, module: Module, purpose: str, caller
+    ) -> bool:
+        if unreg_ph := getattr(utils, "unregister_placeholders", None):
+            try:
+                unreg_ph(module)
+            except Exception:
+                logger.exception(
+                    "Unable to unregister placeholders for %s",
+                    module,
+                )
+
         for unregister in (
             self.unregister_raw_handlers,
             self.unregister_bot_update_handlers,
@@ -2107,16 +2271,19 @@ class Modules:
         for task in tasks:
             if not task.done():
                 task.cancel()
-        await self._wait_module_tasks(tasks, module, "task cancellation")
+        tasks_timed_out = await self._wait_module_tasks(
+            tasks, module, "task cancellation"
+        )
 
         async def unload():
             result = module.on_unload()
             if inspect.isawaitable(result):
                 await result
 
-        await self._wait_module_tasks(
+        unload_timed_out = await self._wait_module_tasks(
             {asyncio.create_task(unload())}, module, "on_unload"
         )
+        return bool(tasks_timed_out or unload_timed_out)
 
     def unregister_loops(self, instance: Module, purpose: str):
         for name, method in utils.iter_module_attrs(instance):
@@ -2146,12 +2313,24 @@ class Modules:
             return getattr(handler, "__self__", None) is instance
 
         removed = 0
+        clients = [self.client, *self.allclients]
+        bot_client = getattr(getattr(self, "inline", None), "_bot_client", None)
+        if bot_client is not None:
+            clients.append(bot_client)
         # The loader's own client is normally part of allclients already;
-        # dict.fromkeys keeps one pass per client
-        for client in dict.fromkeys([self.client, *self.allclients]):
-            for callback, event in list(client.list_event_handlers()):
+        # deduplicate by object identity so unhashable test stubs also work
+        seen_clients = set()
+        for client in clients:
+            if client is None or id(client) in seen_clients:
+                continue
+            seen_clients.add(id(client))
+            list_handlers = getattr(client, "list_event_handlers", None)
+            remove_handler = getattr(client, "remove_event_handler", None)
+            if not callable(list_handlers) or not callable(remove_handler):
+                continue
+            for callback, event in list(list_handlers()):
                 if owned(callback):
-                    removed += client.remove_event_handler(callback, event)
+                    removed += remove_handler(callback, event)
 
         if removed:
             logger.debug(

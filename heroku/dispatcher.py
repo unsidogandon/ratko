@@ -33,6 +33,11 @@ from ._internal import redact
 from .database import Database
 from .loader import Modules
 from .tl_cache import CustomTelegramClient
+from .types import (
+    _get_module_owner,
+    _is_module_unloading,
+    _run_managed_module_coro,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -703,10 +708,13 @@ class CommandDispatcher:
 
     async def handle_raw(self, event: events.Raw):
         """Handle raw events."""
-        for handler in self.raw_handlers:
+        for handler in tuple(self.raw_handlers):
+            owner = _get_module_owner(handler)
+            if _is_module_unloading(owner):
+                continue
             if isinstance(event, tuple(handler.updates)):
                 try:
-                    await handler(event)
+                    await _run_managed_module_coro(owner, handler(event))
                 except Exception as e:
                     logger.exception("Error in raw handler %s: %s", handler.id, e)
 
@@ -922,7 +930,9 @@ class CommandDispatcher:
         chat_prefix = f"{chat_id}." if bl_chats_set or wl_mods_set else None
 
         prepared = False
-        for func in self._modules.watchers:
+        for func in tuple(self._modules.watchers):
+            if _is_module_unloading(_get_module_owner(func)):
+                continue
             if chat_prefix is not None:
                 mod_key = f"{chat_prefix}{func.__self__.__module__}"
                 if mod_key in bl_chats_set or (wl_mods_set and mod_key not in wl_mods_set):
@@ -945,6 +955,9 @@ class CommandDispatcher:
                     continue
 
             if await self._handle_tags(event, func):
+                continue
+
+            if _is_module_unloading(_get_module_owner(func)):
                 continue
 
             # Avoid weird AttributeErrors in weird dochub modules by settings placeholder
@@ -980,9 +993,9 @@ class CommandDispatcher:
         # parsed via _get_logging_caller
         _heroku_client_id_logging_tag = copy.copy(self.client.tg_id)  # noqa: F841
 
-        module = getattr(func, "__self__", None)
+        module = _get_module_owner(func)
         if module is not None:
-            if getattr(module, "_unloading", False):
+            if _is_module_unloading(module):
                 return
             if "_managed_tasks" not in module.__dict__:
                 module._managed_tasks = set()

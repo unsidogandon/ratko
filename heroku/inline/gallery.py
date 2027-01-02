@@ -32,7 +32,12 @@ from herokutl.errors.rpcerrorlist import (
 from herokutl.tl.types import Message
 
 from .. import main, utils
-from ..types import HerokuReplyMarkup
+from ..types import (
+    HerokuReplyMarkup,
+    _get_module_owner,
+    _is_module_unloading,
+    _run_managed_module_coro,
+)
 from .types import InlineMessage, InlineUnit
 
 if typing.TYPE_CHECKING:
@@ -356,9 +361,19 @@ class Gallery(InlineUnit):
             case _ if isinstance(callback, list):
                 photo_url = callback[0]
             case _ if inspect.iscoroutinefunction(callback):
-                photo_url = await callback()
+                owner = _get_module_owner(callback)
+                if _is_module_unloading(owner):
+                    return False
+                photo_url = await _run_managed_module_coro(owner, callback())
+                if photo_url is None and _is_module_unloading(owner):
+                    return False
             case _ if callable(callback):
+                owner = _get_module_owner(callback)
+                if _is_module_unloading(owner):
+                    return False
                 photo_url = callback()
+                if photo_url is None and _is_module_unloading(owner):
+                    return False
             case _:
                 logger.error(
                     (
@@ -384,13 +399,19 @@ class Gallery(InlineUnit):
     async def _load_gallery_photos(self: "InlineManager", unit_id: str):
         """Preloads photo. Should be called via ensure_future"""
         unit = self._units.get(unit_id)
-        if not unit:
+        if not unit or unit.get("_unloading"):
             return
 
-        photo_url = await self._call_photo(unit["next_handler"])
+        next_handler = unit.get("next_handler")
+        if _is_module_unloading(_get_module_owner(next_handler)):
+            return
+
+        photo_url = await self._call_photo(next_handler)
+        if not photo_url:
+            return
 
         unit = self._units.get(unit_id)
-        if not unit:
+        if not unit or unit.get("_unloading"):
             return
 
         unit["photos"] += [photo_url] if isinstance(photo_url, str) else photo_url
@@ -413,7 +434,7 @@ class Gallery(InlineUnit):
 
             unit = self._units[unit_id]
 
-            if not unit.get("slideshow", False):
+            if unit.get("_unloading") or not unit.get("slideshow", False):
                 return
 
             if unit["current_index"] + 1 >= len(unit["photos"]) and isinstance(
@@ -439,27 +460,45 @@ class Gallery(InlineUnit):
         call,
         unit_id: str | None = None,
     ):
-        if not self._units[unit_id].get("slideshow", False):
-            self._units[unit_id]["slideshow"] = True
+        unit = self._units.get(unit_id)
+        if unit is None or unit.get("_unloading"):
+            return
+
+        if not unit.get("slideshow", False):
+            unit["slideshow"] = True
             await self._bot_client.edit_message(
                 call.inline_message_id,
-                self._get_caption(unit_id, self._units[unit_id]["current_index"]),
+                self._get_caption(unit_id, unit["current_index"]),
                 parse_mode="HTML",
                 buttons=self._gallery_markup(unit_id),
             )
             await call.answer("✅ Slideshow on")
         else:
-            del self._units[unit_id]["slideshow"]
+            unit.pop("slideshow", None)
+            prev_task = unit.pop("_slideshow_task", None)
+            if prev_task is not None and not prev_task.done():
+                prev_task.cancel()
             await self._bot_client.edit_message(
                 call.inline_message_id,
-                self._get_caption(unit_id, self._units[unit_id]["current_index"]),
+                self._get_caption(unit_id, unit["current_index"]),
                 parse_mode="HTML",
                 buttons=self._gallery_markup(unit_id),
             )
             await call.answer("🚫 Slideshow off")
             return
 
-        asyncio.ensure_future(
+        if (
+            self._units.get(unit_id) is not unit
+            or unit.get("_unloading")
+            or not unit.get("slideshow", False)
+        ):
+            return
+
+        prev_task = unit.pop("_slideshow_task", None)
+        if prev_task is not None and not prev_task.done():
+            prev_task.cancel()
+
+        unit["_slideshow_task"] = asyncio.ensure_future(
             self._gallery_slideshow_loop(
                 call,
                 unit_id,
@@ -503,6 +542,10 @@ class Gallery(InlineUnit):
         page: int | str,
         unit_id: str | None = None,
     ):
+        if page != "close":
+            unit = self._units.get(unit_id)
+            if unit is None or unit.get("_unloading"):
+                return
         match True:
             case _ if page == "slideshow":
                 await self._gallery_slideshow(call, unit_id)
@@ -535,16 +578,17 @@ class Gallery(InlineUnit):
             ):
                 await self._load_gallery_photos(unit_id)
 
-            if self._units[unit_id]["current_index"] >= len(
-                self._units[unit_id]["photos"]
-            ):
+            unit = self._units.get(unit_id)
+            if unit is None or unit.get("_unloading"):
+                return
+
+            if unit["current_index"] >= len(unit["photos"]):
                 await call.answer("Can't load next photo")
                 return
 
             if (
-                len(self._units[unit_id]["photos"])
-                - self._units[unit_id]["current_index"]
-                < self._units[unit_id].get("preload", 0) // 2
+                len(unit["photos"]) - unit["current_index"]
+                < unit.get("preload", 0) // 2
             ):
                 logger.debug("Started preload for gallery %s", unit_id)
                 asyncio.ensure_future(self._load_gallery_photos(unit_id))
@@ -561,8 +605,11 @@ class Gallery(InlineUnit):
             )
         except MediaPrevInvalidError:
             logger.debug("Error fetching photo content, attempting load next one")
-            del self._units[unit_id]["photos"][self._units[unit_id]["current_index"]]
-            self._units[unit_id]["current_index"] -= 1
+            unit = self._units.get(unit_id)
+            if unit is None or unit.get("_unloading"):
+                return
+            del unit["photos"][unit["current_index"]]
+            unit["current_index"] -= 1
             return await self._gallery_page(call, page, unit_id)
         except FloodWaitError as e:
             await call.answer(

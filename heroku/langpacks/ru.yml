@@ -621,6 +621,7 @@ loader:
   loaded: "<tg-emoji emoji-id=5134452506935427991>🪐</tg-emoji> <b>Модуль</b> <code>{}</code>{} <b>загружен</b>{}{}{}{}{}{}{}{}"
   no_class: "<b>А что выгружать то?</b>"
   unloaded: "{} <b>Модуль {} выгружен.</b>"
+  unloaded_timeout: "{} <b>Модуль {} выгружен, но часть фоновых задач или очистка завершились по таймауту. Проверь логи.</b>"
   unload_suggestions: "<tg-emoji emoji-id=5253780051471642059>❌</tg-emoji> <b>Модуль</b> <code>{}</code> <b>не найден.</b>\n\n<b>Возможно, ты имел в виду:</b>"
   modules_unloaded: "<tg-emoji emoji-id=5784993237412351403>✅</tg-emoji> <b>Выгружено {unloaded_num} модулей:</b>\n<blockquote expandable>{unloaded}</blockquote>"
   not_unloaded: "<tg-emoji emoji-id=5253780051471642059>❌</tg-emoji> <b>Модуль не выгружен.</b>"

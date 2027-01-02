@@ -278,9 +278,13 @@ class List(InlineUnit):
         page: int | str,
         unit_id: str = None,
     ):
+        if page != "close" and unit_id not in self._units:
+            return
         match True:
             case _ if page == "close":
                 deleted = await self._delete_unit_message(call, unit_id=unit_id)
+                if deleted and unit_id is not None:
+                    await self._unload_unit(unit_id)
                 try:
                     await call.answer(
                         "" if deleted else "Error occurred", show_alert=not deleted

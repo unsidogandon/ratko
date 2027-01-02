@@ -143,7 +143,7 @@ class RichInlineResponseTest(unittest.IsolatedAsyncioTestCase):
         self.message.delete.assert_awaited_once_with()
         self.assertEqual(self.operations, ["send inline result", "delete command"])
         self.assertEqual(self.queries[0].rich_article.call_args.kwargs["html"], self.rich)
-        self.assertEqual(self.queries[0].rich_article.call_args.kwargs["buttons"], [])
+        self.assertIsNone(self.queries[0].rich_article.call_args.kwargs["buttons"])
         self.assertEqual(self.manager._units[result.unit_id]["buttons"], [])
         self.assertIsNone(self.manager._units[result.unit_id]["inline_message_id"])
         self.manager._edit_unit.assert_not_awaited()
@@ -171,7 +171,7 @@ class RichInlineResponseTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result)
         self.message.delete.assert_awaited_once()
         self.manager.bot.edit_message_reply_markup.assert_not_awaited()
-        self.assertEqual(self.queries[0].rich_article.call_args.kwargs["buttons"], [])
+        self.assertIsNone(self.queries[0].rich_article.call_args.kwargs["buttons"])
 
     async def test_rich_without_explicit_ttl_does_not_edit_to_fallback_text(self):
         result = await self.manager.form(
@@ -180,7 +180,7 @@ class RichInlineResponseTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result)
         self.manager._edit_unit.assert_not_awaited()
         self.assertEqual(self.manager._units[result.unit_id]["rich_message"], self.rich)
-        self.assertEqual(self.queries[0].rich_article.call_args.kwargs["buttons"], [])
+        self.assertIsNone(self.queries[0].rich_article.call_args.kwargs["buttons"])
 
     async def test_existing_rich_buttons_are_preserved(self):
         buttons = [[{"text": "keep", "data": "test-callback"}]]

@@ -10,6 +10,7 @@
 # You can redistribute it and/or modify it under the terms of the GNU AGPLv3
 # 🔑 https://www.gnu.org/licenses/agpl-3.0.html
 
+import contextlib
 import inspect
 import logging
 import time
@@ -19,6 +20,11 @@ from asyncio import Event
 from herokutl.tl.types import UpdateBotInlineSend
 
 from .. import utils, security
+from ..types import (
+    _get_module_owner,
+    _is_module_unloading,
+    _run_managed_module_coro,
+)
 from .types import BotInlineCall, InlineCall, InlineQuery, InlineUnit
 
 if typing.TYPE_CHECKING:
@@ -41,9 +47,9 @@ class Events(InlineUnit):
             ):
                 return
 
-        for mod in self._allmodules.modules:
+        for mod in tuple(self._allmodules.modules):
             if (
-                getattr(mod, "_unloading", False)
+                _is_module_unloading(mod)
                 or not getattr(mod, "_ratko_ready", True)
                 or not hasattr(mod, "bot_watcher")
                 or wrapped_message.text == "/start"
@@ -52,7 +58,7 @@ class Events(InlineUnit):
                 continue
 
             try:
-                await mod.bot_watcher(wrapped_message)
+                await _run_managed_module_coro(mod, mod.bot_watcher(wrapped_message))
             except Exception:
                 logger.exception("Error on running bot watcher!")
 
@@ -77,20 +83,38 @@ class Events(InlineUnit):
             return
 
         cmd = query.split()[0].lower()
+        handler = self._allmodules.inline_handlers.get(cmd)
+        inline_owners = getattr(self._allmodules, "_inline_handler_owners", None) or {}
+        owner = (
+            inline_owners.get(cmd) or _get_module_owner(handler)
+            if handler is not None
+            else None
+        )
         if (
-            cmd in self._allmodules.inline_handlers
+            handler is not None
+            and not _is_module_unloading(owner)
             and await self.check_inline_security(
-                func=self._allmodules.inline_handlers[cmd],
+                func=handler,
                 user=wrapped_query.from_user.id,
             )
         ):
+            if (
+                self._allmodules.inline_handlers.get(cmd) is not handler
+                or _is_module_unloading(owner)
+            ):
+                return
             try:
                 if not (
-                    result := await self._allmodules.inline_handlers[cmd](wrapped_query)
+                    result := await _run_managed_module_coro(
+                        owner, handler(wrapped_query)
+                    )
                 ):
                     return
             except Exception:
                 logger.exception("Error on running inline watcher!")
+                return
+
+            if _is_module_unloading(owner):
                 return
 
             if isinstance(result, dict):
@@ -123,12 +147,21 @@ class Events(InlineUnit):
                         " `file`, so it must contain `mime_type` as well"
                     )
 
+            if _is_module_unloading(owner):
+                return
+
             try:
-                await wrapped_query.answer(
-                    [
+                built_results = []
+                for res in result:
+                    if _is_module_unloading(owner):
+                        return
+                    built_results.append(
                         await self._build_inline_result(wrapped_query, res)
-                        for res in result
-                    ],
+                    )
+                if _is_module_unloading(owner):
+                    return
+                await wrapped_query.answer(
+                    built_results,
                     cache_time=0,
                 )
             except Exception:
@@ -298,12 +331,27 @@ class Events(InlineUnit):
         )
         user_id = call.sender_id
 
-        for func in self._allmodules.callback_handlers.values():
+        callback_owners = (
+            getattr(self._allmodules, "_callback_handler_owners", None) or {}
+        )
+        for cb_name, func in tuple(self._allmodules.callback_handlers.items()):
+            owner = (
+                callback_owners.get(cb_name)
+                or callback_owners.get(cb_name.lower())
+                or _get_module_owner(func)
+            )
+            if _is_module_unloading(owner):
+                continue
             if await self.check_inline_security(func=func, user=user_id):
+                if _is_module_unloading(owner):
+                    continue
                 try:
-                    await func(
-                        (InlineCall if call.via_inline else BotInlineCall)(
-                            call, self, None
+                    await _run_managed_module_coro(
+                        owner,
+                        func(
+                            (InlineCall if call.via_inline else BotInlineCall)(
+                                call, self, None
+                            ),
                         ),
                     )
                 except Exception:
@@ -314,7 +362,13 @@ class Events(InlineUnit):
                     )
                     continue
 
-        for unit_id, unit, button in self._iter_callback_buttons(call_data):
+        for unit_id, unit, button in list(self._iter_callback_buttons(call_data)):
+            callback = button.get("callback")
+            if not callable(callback):
+                continue
+            owner = _get_module_owner(callback)
+            if _is_module_unloading(owner):
+                return
             match True:
                 case _ if (
                     button.get("disable_security", False)
@@ -344,13 +398,23 @@ class Events(InlineUnit):
                     )
                     return
 
+            if (
+                unit_id not in self._units
+                or self._units.get(unit_id) is not unit
+                or _is_module_unloading(owner)
+            ):
+                return
+
             try:
-                result = await button["callback"](
-                    (InlineCall if call.via_inline else BotInlineCall)(
-                        call, self, unit_id
+                result = await _run_managed_module_coro(
+                    owner,
+                    callback(
+                        (InlineCall if call.via_inline else BotInlineCall)(
+                            call, self, unit_id
+                        ),
+                        *button.get("args", []),
+                        **button.get("kwargs", {}),
                     ),
-                    *button.get("args", []),
-                    **button.get("kwargs", {}),
                 )
             except Exception:
                 logger.exception("Error on running callback watcher!")
@@ -365,43 +429,71 @@ class Events(InlineUnit):
 
             return result
 
-        if call_data in self._custom_map:
+        entry = self._custom_map.get(call_data)
+        if entry is not None:
+            handler = entry.get("handler")
+            if not callable(handler):
+                return
+            owner = _get_module_owner(handler)
+            if _is_module_unloading(owner):
+                return
+
             match True:
                 case _ if (
-                    self._custom_map[call_data].get("disable_security", False)
+                    entry.get("disable_security", False)
                     or (
-                        self._custom_map[call_data].get("force_me", False)
+                        entry.get("force_me", False)
                         and user_id == self._me
                     )
-                    or not self._custom_map[call_data].get("force_me", False)
+                    or not entry.get("force_me", False)
                     and (
                         await self.check_inline_security(
-                            func=self._custom_map[call_data].get(
+                            func=entry.get(
                                 "perms_map",
                                 lambda: self._client.dispatcher.security._default,
                             )(),
                             user=user_id,
                         )
-                        if "message" in self._custom_map[call_data]
+                        if "message" in entry
                         else False
                     )
                 ):
                     pass
                 case (
                     _
-                ) if user_id not in self._client.dispatcher.security._owner and user_id not in self._custom_map[
-                    call_data
-                ].get(
+                ) if user_id not in self._client.dispatcher.security._owner and user_id not in entry.get(
                     "always_allow", []
                 ):
                     await call.answer(self.translator.getkey("inline.button403"))
                     return
 
-            await self._custom_map[call_data]["handler"](
-                (InlineCall if call.via_inline else BotInlineCall)(call, self, None),
-                *self._custom_map[call_data].get("args", []),
-                **self._custom_map[call_data].get("kwargs", {}),
-            )
+            if (
+                self._custom_map.get(call_data) is not entry
+                or _is_module_unloading(owner)
+            ):
+                return
+
+            try:
+                await _run_managed_module_coro(
+                    owner,
+                    handler(
+                        (InlineCall if call.via_inline else BotInlineCall)(
+                            call, self, None
+                        ),
+                        *entry.get("args", []),
+                        **entry.get("kwargs", {}),
+                    ),
+                )
+            except Exception:
+                logger.exception("Error on running custom callback handler!")
+                with contextlib.suppress(Exception):
+                    await call.answer(
+                        (
+                            "Error occurred while processing request. More info"
+                            " in logs"
+                        ),
+                        alert=True,
+                    )
             return
 
     async def _chosen_inline_handler(
@@ -416,7 +508,7 @@ class Events(InlineUnit):
         if not query:
             return
 
-        for unit_id, unit in self._units.items():
+        for unit_id, unit in tuple(self._units.items()):
             if (
                 unit_id == query
                 and "future" in unit
@@ -454,14 +546,24 @@ class Events(InlineUnit):
                         async def answer(self, *args, **kwargs):
                             return None
 
+                    handler = button.get("handler")
+                    if not callable(handler):
+                        return
+                    owner = _get_module_owner(handler)
+                    if _is_module_unloading(owner):
+                        return
+
                     try:
-                        return await button["handler"](
-                            InlineCall(
-                                ChosenInlineCall(chosen_inline_query), self, unit_id
+                        return await _run_managed_module_coro(
+                            owner,
+                            handler(
+                                InlineCall(
+                                    ChosenInlineCall(chosen_inline_query), self, unit_id
+                                ),
+                                query,
+                                *button.get("args", []),
+                                **button.get("kwargs", {}),
                             ),
-                            query,
-                            *button.get("args", []),
-                            **button.get("kwargs", {}),
                         )
                     except Exception:
                         logger.exception(
@@ -471,11 +573,21 @@ class Events(InlineUnit):
 
     async def _query_help(self: "InlineManager", inline_query: InlineQuery):
         _help = []
-        for name, fun in self._allmodules.inline_handlers.items():
+        inline_owners = getattr(self._allmodules, "_inline_handler_owners", None) or {}
+        for name, fun in tuple(self._allmodules.inline_handlers.items()):
+            owner = (
+                inline_owners.get(name)
+                or inline_owners.get(name.lower())
+                or _get_module_owner(fun)
+            )
+            if _is_module_unloading(owner):
+                continue
             if not await self.check_inline_security(
                 func=fun,
                 user=inline_query.from_user.id,
             ):
+                continue
+            if _is_module_unloading(owner):
                 continue
 
             try:

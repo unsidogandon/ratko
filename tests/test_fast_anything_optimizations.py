@@ -301,17 +301,18 @@ class ModulesAndTypesOptimizationTest(unittest.TestCase):
     def test_handler_scan_skips_only_inherited_handler_maps(self):
         class M(Module):
             @property
-            def commands(self):
-                return self.dynamic
+            def broken(self):
+                raise AssertionError("properties must never be evaluated")
 
         m = M()
         m.dynamic = lambda: None
         attrs = dict(loader.utils.iter_module_attrs(m))
-        self.assertIs(attrs["commands"], m.dynamic)
         self.assertIs(attrs["dynamic"], m.dynamic)
+        self.assertNotIn("broken", attrs)
+        self.assertNotIn("commands", attrs)
         self.assertNotIn("heroku_commands", attrs)
         self.assertNotIn("watchers", attrs)
-        self.assertIn("watchers", dict(loader.utils.iter_attrs(m)))
+        self.assertIn("watchers", dict(loader.utils.iter_attrs(Module())))
 
     def test_get_members_matches_alphabetical_order_and_instance_callables(self):
         class M(Module):

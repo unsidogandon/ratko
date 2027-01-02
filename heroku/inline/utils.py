@@ -100,6 +100,17 @@ class Utils(InlineUnit):
 
         map_ = self._normalize_markup(map_)
 
+        def _callback_owner_unloading(cb):
+            while isinstance(cb, functools.partial):
+                cb = cb.func
+            if cb is None:
+                return False
+            if type(cb).__module__.startswith("unittest.mock"):
+                owner = cb.__dict__.get("__self__")
+            else:
+                owner = getattr(cb, "__self__", None)
+            return owner is not None and getattr(owner, "_unloading", False) is True
+
         setup_callbacks = False
 
         for row in map_:
@@ -133,11 +144,19 @@ class Utils(InlineUnit):
                             text=button["message"],
                         )
 
-                if "callback" in button and "_callback_data" not in button:
+                if (
+                    "callback" in button
+                    and not _callback_owner_unloading(button["callback"])
+                    and "_callback_data" not in button
+                ):
                     button["_callback_data"] = utils.rand(30)
                     setup_callbacks = True
 
-                if "input" in button and "_switch_query" not in button:
+                if (
+                    "input" in button
+                    and not _callback_owner_unloading(button.get("handler"))
+                    and "_switch_query" not in button
+                ):
                     button["_switch_query"] = utils.rand(10)
 
         for row in map_:
@@ -163,6 +182,14 @@ class Utils(InlineUnit):
                             btn_kwargs["url"] = button["url"]
 
                         case _ if "callback" in button:
+                            if _callback_owner_unloading(button["callback"]):
+                                if cb_id := button.get("_callback_data"):
+                                    self._custom_map.pop(cb_id, None)
+                                logger.debug(
+                                    "Skipping callback button for unloading module"
+                                )
+                                continue
+
                             btn_kwargs["data"] = button["_callback_data"]
 
                             previous = self._custom_map.get(button["_callback_data"], {})
@@ -187,6 +214,11 @@ class Utils(InlineUnit):
                                 ] = unit_id
 
                         case _ if "input" in button:
+                            if _callback_owner_unloading(button.get("handler")):
+                                logger.debug(
+                                    "Skipping input button for unloading module"
+                                )
+                                continue
                             btn_kwargs["switch_inline_query_current_chat"] = (
                                 button["_switch_query"] + " "
                             )
@@ -234,17 +266,21 @@ class Utils(InlineUnit):
                     logger.exception(f"Unexpected error creating button: {e}")
                     return None
 
-            markup.append(line)
+            if line:
+                markup.append(line)
 
-        return markup
+        return markup or None
 
     generate_markup = _generate_markup
 
     async def _close_unit_handler(self: "InlineManager", call: InlineCall):
+        unit_id = getattr(call, "unit_id", None)
         deleted = await self._delete_unit_message(
             call,
-            unit_id=getattr(call, "unit_id", None),
+            unit_id=unit_id,
         )
+        if deleted and unit_id is not None:
+            await self._unload_unit(unit_id)
         try:
             await call.answer("" if deleted else "Error occurred", show_alert=not deleted)
         except Exception:
@@ -379,7 +415,45 @@ class Utils(InlineUnit):
         :param query: Callback query
         :return: Status of edit
         """
-        reply_markup = self._validate_markup(reply_markup) or []
+        def _callback_owner_unloading(cb):
+            while isinstance(cb, functools.partial):
+                cb = cb.func
+            if cb is None:
+                return False
+            if type(cb).__module__.startswith("unittest.mock"):
+                owner = cb.__dict__.get("__self__")
+            else:
+                owner = getattr(cb, "__self__", None)
+            return owner is not None and getattr(owner, "_unloading", False) is True
+
+        def _strip_unloading_buttons(markup):
+            if not isinstance(markup, (list, tuple)):
+                return markup
+            cleaned = []
+            for row in markup:
+                if not isinstance(row, (list, tuple)):
+                    continue
+                kept = []
+                for button in row:
+                    if not isinstance(button, dict):
+                        kept.append(button)
+                        continue
+                    if (
+                        "callback" in button
+                        and _callback_owner_unloading(button["callback"])
+                    ) or (
+                        "input" in button
+                        and _callback_owner_unloading(button.get("handler"))
+                    ):
+                        if cb_id := button.get("_callback_data"):
+                            self._custom_map.pop(cb_id, None)
+                        continue
+                    kept.append(button)
+                if kept:
+                    cleaned.append(kept)
+            return cleaned
+
+        reply_markup = _strip_unloading_buttons(self._validate_markup(reply_markup) or [])
 
         if text is not None and not isinstance(text, str):
             logger.error(
@@ -433,6 +507,12 @@ class Utils(InlineUnit):
             unit = {}
 
         def commit_unit_update():
+            if "buttons" in pending_unit_update:
+                pending_unit_update["buttons"] = _strip_unloading_buttons(
+                    pending_unit_update["buttons"]
+                )
+            else:
+                _strip_unloading_buttons(reply_markup)
             if unit_id is not None and unit_id in self._units:
                 self._units[unit_id].update(pending_unit_update)
                 # Drop the inline button index (buttons may have changed)
@@ -638,6 +718,10 @@ class Utils(InlineUnit):
             return False
 
         unit["_unloading"] = True
+        unit.pop("slideshow", None)
+        slideshow_task = unit.pop("_slideshow_task", None)
+        if slideshow_task is not None and not slideshow_task.done():
+            slideshow_task.cancel()
         try:
             if callable(unit.get("on_unload")):
                 result = unit["on_unload"]()
