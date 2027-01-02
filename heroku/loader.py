@@ -383,11 +383,16 @@ class InfiniteLoop:
         self._stop_clause = stop_clause
         self.autostart = autostart
         self._wait_for_stop = asyncio.Event()
+        self._stopping_tasks: set[asyncio.Task] = set()
 
     def _stop(self, task):
+        stopping = self.__dict__.get("_stopping_tasks")
+        if stopping is not None:
+            stopping.discard(task)
         if self._task is task:
             self._task = None
             self.status = False
+        if self._task is None and not stopping:
             self._wait_for_stop.set()
         if not task.cancelled():
             task.exception()
@@ -399,11 +404,35 @@ class InfiniteLoop:
             )
 
         self.status = False
+        current_task = asyncio.current_task()
+        stopping = self.__dict__.setdefault("_stopping_tasks", set())
         task = self._task
-        if task and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-            return asyncio.ensure_future(self._wait_for_stop.wait())
+        if task is not None:
+            self._task = None
+            if not task.done():
+                stopping.add(task)
 
+                def _on_stop_done(_task):
+                    stopping.discard(_task)
+                    if self._task is None and not stopping:
+                        self._wait_for_stop.set()
+
+                task.add_done_callback(_on_stop_done)
+                if task is not current_task:
+                    task.cancel()
+
+        pending = [
+            t for t in tuple(stopping) if not t.done() and t is not current_task
+        ]
+        if pending:
+
+            async def _wait_pending():
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            return asyncio.ensure_future(_wait_pending())
+
+        if self._task is None and not stopping:
+            self._wait_for_stop.set()
         return asyncio.ensure_future(stop_placeholder())
 
     def start(self, *args, **kwargs):
@@ -412,7 +441,7 @@ class InfiniteLoop:
                 self.module_instance.allmodules.client.tg_id
             )
 
-        if getattr(self.module_instance, "_unloading", False):
+        if getattr(self.module_instance, "_unloading", False) is True:
             return
 
         if self._task is None:
@@ -421,18 +450,42 @@ class InfiniteLoop:
             self._task.add_done_callback(self._stop)
 
     async def actual_loop(self, *args, **kwargs):
+        current_task = asyncio.current_task()
+
         # Wait for loader to set attribute
         while not self.module_instance:
+            if self._task is not None and self._task is not current_task:
+                return
             await asyncio.sleep(0.01)
+
+        if (
+            getattr(self.module_instance, "_unloading", False) is True
+            or (self._task is not None and self._task is not current_task)
+        ):
+            if self._task is current_task:
+                self.status = False
+            return
 
         if isinstance(self._stop_clause, str) and self._stop_clause:
             self.module_instance.set(self._stop_clause, True)
 
         self.status = True
 
-        while self.status:
+        while self.status and (
+            self._task is None or self._task is current_task
+        ):
+            if getattr(self.module_instance, "_unloading", False) is True:
+                break
+
             if self._wait_before:
                 await asyncio.sleep(self.interval)
+
+            if (
+                not self.status
+                or (self._task is not None and self._task is not current_task)
+                or getattr(self.module_instance, "_unloading", False) is True
+            ):
+                break
 
             if (
                 isinstance(self._stop_clause, str)
@@ -448,7 +501,11 @@ class InfiniteLoop:
             except Exception:
                 logger.exception("Error running loop!")
 
-            if not self.status:
+            if (
+                not self.status
+                or (self._task is not None and self._task is not current_task)
+                or getattr(self.module_instance, "_unloading", False) is True
+            ):
                 break
 
             if not self._wait_before:
@@ -801,6 +858,7 @@ class Modules:
         self.translator = translator
         self.secure_boot = False
         self._ready_event: asyncio.Event | None = None
+        self._registration_locks: dict[str, asyncio.Lock] = {}
         asyncio.ensure_future(self._junk_collector())
         self.inline = InlineManager(self.client, self._db, self)
         self.client.heroku_inline = self.inline
@@ -1048,7 +1106,7 @@ class Modules:
                     )
                     if any(
                         not getattr(m, "_unloading", False)
-                        and m.__class__.__name__ == expected_cls
+                        and m.__class__.__name__.lower() == expected_cls.lower()
                         for m in self.modules
                     ):
                         logger.debug(
@@ -1249,7 +1307,8 @@ class Modules:
             if module_class is not None:
                 if skip_existing and any(
                     not getattr(existing, "_unloading", False)
-                    and existing.__class__.__name__ == module_class.__name__
+                    and existing.__class__.__name__.lower()
+                    == module_class.__name__.lower()
                     for existing in self.modules
                 ):
                     logger.debug(
@@ -1267,7 +1326,8 @@ class Modules:
 
             if skip_existing and any(
                 not getattr(existing, "_unloading", False)
-                and existing.__class__.__name__ == ret.__class__.__name__
+                and existing.__class__.__name__.lower()
+                == ret.__class__.__name__.lower()
                 for existing in self.modules
             ):
                 logger.debug(
@@ -1322,12 +1382,30 @@ class Modules:
         return path
 
     @staticmethod
-    def _forget_module_namespace(instance: Module):
+    def _forget_module_namespace(
+        instance: Module,
+        loaded_modules: typing.Iterable[Module] | None = None,
+    ):
         """Only remove the Python namespace owned by this exact instance."""
         module = getattr(instance, "__python_module__", None)
-        if module is not None and sys.modules.get(module.__name__) is module:
-            sys.modules.pop(module.__name__, None)
         if module is not None:
+            mod_name = getattr(module, "__name__", None)
+            if mod_name and sys.modules.get(mod_name) is module:
+                if loaded_modules is None:
+                    loaded_modules = (
+                        getattr(getattr(instance, "allmodules", None), "modules", ())
+                        or ()
+                    )
+                still_used = any(
+                    other is not instance
+                    and (
+                        getattr(other, "__python_module__", None) is module
+                        or getattr(other.__class__, "__module__", None) == mod_name
+                    )
+                    for other in loaded_modules
+                )
+                if not still_used:
+                    sys.modules.pop(mod_name, None)
             del instance.__python_module__
 
     def add_aliases(self, aliases: dict):
@@ -1389,12 +1467,21 @@ class Modules:
 
     def unregister_bot_update_handlers(self, instance: Module, purpose: str):
         """Unregister bot update handlers for a module"""
+        registered_map = getattr(self.inline, "_bot_update_handlers", None)
         for name, handler in utils.iter_module_attrs(instance):
             if not getattr(handler, "is_bot_update_handler", False):
                 continue
 
             for update_type in getattr(handler, "bot_update_types", []):
-                self.inline.unregister_bot_update_handler(f"{handler.id}_{update_type}")
+                key = f"{handler.id}_{update_type}"
+                if isinstance(registered_map, dict) and key in registered_map:
+                    reg_handler = registered_map[key][1]
+                    while isinstance(reg_handler, partial):
+                        reg_handler = reg_handler.func
+                    reg_owner = getattr(reg_handler, "__self__", None)
+                    if reg_owner is not None and reg_owner is not instance:
+                        continue
+                self.inline.unregister_bot_update_handler(key)
                 logger.debug(
                     "Unregistered bot update handler %s of module %s for %s",
                     name,
@@ -1661,7 +1748,11 @@ class Modules:
         self._tables_dirty = True
 
         for _watcher in list(self.watchers):
-            if _watcher.__self__.__class__.__name__ == instance.__class__.__name__:
+            owner = getattr(_watcher, "__self__", None)
+            if owner is instance or (
+                owner is not None
+                and owner.__class__.__name__ == instance.__class__.__name__
+            ):
                 logger.debug("Removing watcher %s for update", _watcher)
                 self.watchers.remove(_watcher)
 
@@ -1768,48 +1859,120 @@ class Modules:
         with contextlib.suppress(AttributeError):
             _heroku_client_id_logging_tag = copy.copy(self.client.tg_id)  # noqa: F841
 
-        if skip_existing and any(
-            not getattr(module, "_unloading", False)
-            and module.__class__.__name__ == instance.__class__.__name__
-            for module in self.modules
-        ):
-            return False
+        def _public_name(mod: Module) -> str:
+            mod_name = getattr(mod, "name", None)
+            if isinstance(mod_name, str) and mod_name:
+                return mod_name
+            strings = getattr(mod, "strings", None)
+            if isinstance(strings, dict):
+                val = strings.get("name")
+                if isinstance(val, str) and val:
+                    return val
+            return ""
 
-        instance.allmodules = self
-        instance.internal_init()
+        locks = self.__dict__.setdefault("_registration_locks", {})
+        inst_cls_lower = instance.__class__.__name__.lower()
+        lock = locks.get(inst_cls_lower)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[inst_cls_lower] = lock
 
-        for module in list(self.modules):
-            if module.__class__.__name__ == instance.__class__.__name__:
-                if not self._remove_core_protection and module.__origin__.startswith(
-                    "<core"
-                ):
-                    raise CoreOverwriteError(
-                        module=(
-                            module.__class__.__name__[:-3]
-                            if module.__class__.__name__.endswith("Mod")
-                            else module.__class__.__name__
+        async with lock:
+            if skip_existing and any(
+                not getattr(module, "_unloading", False)
+                and module.__class__.__name__.lower() == inst_cls_lower
+                for module in self.modules
+            ):
+                return False
+
+            inst_origin = str(getattr(instance, "__origin__", "") or "")
+            is_core_instance = inst_origin.startswith("<core")
+
+            if not self._remove_core_protection:
+                inst_name_lower = _public_name(instance).lower()
+                inst_identifiers = {
+                    ident
+                    for ident in (inst_cls_lower, inst_name_lower)
+                    if ident
+                }
+
+                for module in self.modules:
+                    mod_origin = str(getattr(module, "__origin__", "") or "")
+                    if not mod_origin.startswith("<core"):
+                        continue
+                    mod_cls_name = module.__class__.__name__
+                    mod_identifiers = {
+                        ident
+                        for ident in (
+                            mod_cls_name.lower(),
+                            _public_name(module).lower(),
                         )
-                    )
+                        if ident
+                    }
+                    if inst_identifiers & mod_identifiers:
+                        raise CoreOverwriteError(
+                            module=(
+                                mod_cls_name[:-3]
+                                if mod_cls_name.endswith("Mod")
+                                else mod_cls_name
+                            )
+                        )
 
-                logger.debug("Removing module %s for update", module)
-                if getattr(module, "_ratko_ready", False):
-                    save_module_config(module)
-                await self._shutdown_module(module, "update")
-                if module in self.modules:
-                    self.modules.remove(module)
+                if not is_core_instance:
+                    core_commands = {
+                        cmd.lower()
+                        for cmd in (getattr(self, "_core_commands", ()) or ())
+                        if isinstance(cmd, str)
+                    }
+                    for module in self.modules:
+                        if str(getattr(module, "__origin__", "") or "").startswith(
+                            "<core"
+                        ):
+                            mod_cmds = getattr(module, "heroku_commands", None)
+                            if not isinstance(mod_cmds, dict):
+                                mod_cmds = getattr(module, "commands", None)
+                            if isinstance(mod_cmds, dict):
+                                core_commands.update(
+                                    cmd.lower()
+                                    for cmd in mod_cmds
+                                    if isinstance(cmd, str)
+                                )
 
-        if skip_existing and any(
-            not getattr(module, "_unloading", False)
-            and module.__class__.__name__ == instance.__class__.__name__
-            for module in self.modules
-        ):
-            return False
+                    inst_cmds = getattr(instance, "heroku_commands", None)
+                    if not isinstance(inst_cmds, dict):
+                        inst_cmds = getattr(instance, "commands", None)
+                    if isinstance(inst_cmds, dict):
+                        for _command in inst_cmds:
+                            if (
+                                isinstance(_command, str)
+                                and _command.lower() in core_commands
+                            ):
+                                raise CoreOverwriteError(command=_command)
 
-        instance._ratko_ready = False
-        self.modules += [instance]
-        if hasattr(self, "_lookup_cache"):
-            del self._lookup_cache
-        return True
+            instance.allmodules = self
+            instance.internal_init()
+
+            for module in list(self.modules):
+                if module.__class__.__name__.lower() == inst_cls_lower:
+                    logger.debug("Removing module %s for update", module)
+                    if getattr(module, "_ratko_ready", False):
+                        save_module_config(module)
+                    await self._shutdown_module(module, "update")
+                    if module in self.modules:
+                        self.modules.remove(module)
+
+            if skip_existing and any(
+                not getattr(module, "_unloading", False)
+                and module.__class__.__name__.lower() == inst_cls_lower
+                for module in self.modules
+            ):
+                return False
+
+            instance._ratko_ready = False
+            self.modules += [instance]
+            if hasattr(self, "_lookup_cache"):
+                del self._lookup_cache
+            return True
 
     def _rebuild_alias_index(self) -> None:
         """Rebuild the alias lookup index from the current command table.
@@ -1979,12 +2142,72 @@ class Modules:
         if getattr(mod, "_unloading", False) or mod not in self.modules:
             return
 
+        # Bind InfiniteLoop attributes before on_dlmod() / client_ready() so loops
+        # started during initialization already know their module_instance, respect
+        # _unloading, and never spin waiting for module_instance to be assigned.
+        for _, method in utils.iter_module_attrs(mod):
+            if isinstance(method, InfiniteLoop):
+                setattr(method, "module_instance", mod)
+
+        async def _run_managed(coro):
+            if getattr(mod, "_unloading", False) is True:
+                if inspect.iscoroutine(coro):
+                    coro.close()
+                return None
+
+            if not inspect.iscoroutine(coro):
+
+                async def _await_wrapper(awaitable):
+                    return await awaitable
+
+                coro = _await_wrapper(coro)
+
+            task = asyncio.create_task(coro)
+            managed = mod.__dict__.get("_managed_tasks")
+            if not isinstance(managed, set):
+                managed = set()
+                mod._managed_tasks = managed
+            managed.add(task)
+            task.add_done_callback(managed.discard)
+
+            waiter = asyncio.get_running_loop().create_future()
+
+            def _on_done(_task):
+                if not waiter.done():
+                    waiter.set_result(None)
+
+            task.add_done_callback(_on_done)
+            try:
+                await waiter
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception(
+                        "Managed ready task %s raised during outer cancellation cleanup",
+                        task,
+                    )
+                raise
+
+            if task.cancelled():
+                if (
+                    getattr(mod, "_unloading", False) is True
+                    or mod not in self.modules
+                ):
+                    return None
+                raise asyncio.CancelledError()
+            return task.result()
+
         if from_dlmod:
             try:
                 if len(inspect.signature(mod.on_dlmod).parameters) == 2:
-                    await mod.on_dlmod(self.client, self._db)
+                    await _run_managed(mod.on_dlmod(self.client, self._db))
                 else:
-                    await mod.on_dlmod()
+                    await _run_managed(mod.on_dlmod())
             except Exception:
                 logger.info("Can't process `on_dlmod` hook", exc_info=True)
 
@@ -1993,9 +2216,9 @@ class Modules:
 
         try:
             if len(inspect.signature(mod.client_ready).parameters) == 2:
-                await mod.client_ready(self.client, self._db)
+                await _run_managed(mod.client_ready(self.client, self._db))
             else:
-                await mod.client_ready()
+                await _run_managed(mod.client_ready())
         except SelfUnload as e:
             if no_self_unload:
                 raise e
@@ -2006,6 +2229,47 @@ class Modules:
                 self.modules.remove(mod)
             return
         except SelfSuspend as e:
+            mod._ratko_ready = False
+            mod._ratko_suspended = True
+            if unreg_ph := getattr(utils, "unregister_placeholders", None):
+                try:
+                    unreg_ph(mod)
+                except Exception:
+                    logger.exception(
+                        "Unable to unregister placeholders for suspended %s",
+                        mod,
+                    )
+            for unregister in (
+                self.unregister_raw_handlers,
+                self.unregister_bot_update_handlers,
+                self.unregister_commands,
+                self.unregister_watchers,
+                self.unregister_inline_stuff,
+                self.unregister_event_handlers,
+            ):
+                try:
+                    unregister(mod, "suspend")
+                except Exception:
+                    logger.exception(
+                        "Unable to unregister %s for suspended %s",
+                        unregister.__name__,
+                        mod,
+                    )
+            tasks = set(getattr(mod, "_managed_tasks", ()))
+            for _, method in utils.iter_module_attrs(mod):
+                if isinstance(method, InfiniteLoop):
+                    method.status = False
+                    if method._task is not None:
+                        tasks.add(method._task)
+                    tasks.update(getattr(method, "_stopping_tasks", ()))
+            tasks.discard(asyncio.current_task())
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await self._wait_module_tasks(
+                    tasks, mod, "suspend task cancellation"
+                )
             if no_self_unload:
                 raise e
 
@@ -2074,6 +2338,7 @@ class Modules:
         self.register_watchers(mod)
         self.register_raw_handlers(mod)
         self.register_bot_update_handlers(mod)
+        mod._ratko_suspended = False
         mod._ratko_ready = True
 
         if pack_url and not from_dlmod:
@@ -2114,53 +2379,66 @@ class Modules:
         with contextlib.suppress(AttributeError):
             _heroku_client_id_logging_tag = copy.copy(self.client.tg_id)  # noqa: F841
 
-        for module in self.modules.copy():
-            if classname.lower() in (
-                module.name.lower(),
+        target_lower = classname.lower()
+        matches = [
+            module
+            for module in self.modules.copy()
+            if target_lower
+            in (
+                str(getattr(module, "name", "") or "").lower(),
                 module.__class__.__name__.lower(),
-            ):
-                if not self._remove_core_protection and module.__origin__.startswith(
-                    "<core"
-                ):
-                    raise CoreUnloadError(module.__class__.__name__)
+            )
+        ]
+        non_core_matches = [
+            module
+            for module in matches
+            if not str(getattr(module, "__origin__", "") or "").startswith("<core")
+        ]
+        candidates = non_core_matches if non_core_matches else matches
 
-                name = module.__class__.__name__
-                if module not in self.modules:
-                    continue
+        for module in candidates:
+            if not self._remove_core_protection and str(
+                getattr(module, "__origin__", "") or ""
+            ).startswith("<core"):
+                raise CoreUnloadError(module.__class__.__name__)
 
-                if save_config:
-                    try:
-                        save_module_config(module)
-                    except Exception:
-                        logger.exception(
-                            "Failed to save settings for %s during unload",
-                            name,
-                        )
+            name = module.__class__.__name__
+            if module not in self.modules:
+                continue
 
-                worked += [name]
+            if save_config:
+                try:
+                    save_module_config(module)
+                except Exception:
+                    logger.exception(
+                        "Failed to save settings for %s during unload",
+                        name,
+                    )
 
-                path = os.path.join(
-                    LOADED_MODULES_DIR,
-                    f"{name}_{self.client.tg_id}.py",
-                )
+            worked += [name]
 
-                if os.path.isfile(path):
-                    try:
-                        os.remove(path)
-                        logger.debug("Removed %s file at path %s", name, path)
-                    except FileNotFoundError:
-                        pass
+            path = os.path.join(
+                LOADED_MODULES_DIR,
+                f"{name}_{self.client.tg_id}.py",
+            )
 
-                logger.debug("Removing module %s for unload", module)
-                if module in self.modules:
-                    self.modules.remove(module)
-                if hasattr(self, "_lookup_cache"):
-                    del self._lookup_cache
+            if os.path.isfile(path):
+                try:
+                    os.remove(path)
+                    logger.debug("Removed %s file at path %s", name, path)
+                except FileNotFoundError:
+                    pass
 
-                if await self._shutdown_module(module, "unload"):
-                    timed_out_mods.append(name)
-                    if timed_out is not None:
-                        timed_out.append(name)
+            logger.debug("Removing module %s for unload", module)
+            if module in self.modules:
+                self.modules.remove(module)
+            if hasattr(self, "_lookup_cache"):
+                del self._lookup_cache
+
+            if await self._shutdown_module(module, "unload"):
+                timed_out_mods.append(name)
+                if timed_out is not None:
+                    timed_out.append(name)
 
         logger.debug("Worked: %s", worked)
         return worked
@@ -2229,7 +2507,7 @@ class Modules:
                 await self._finish_shutdown_handlers(module, purpose, caller)
             )
         finally:
-            self._forget_module_namespace(module)
+            self._forget_module_namespace(module, self.modules)
 
     async def _finish_shutdown_handlers(
         self, module: Module, purpose: str, caller
@@ -2266,6 +2544,7 @@ class Modules:
                 method.status = False
                 if method._task is not None:
                     tasks.add(method._task)
+                tasks.update(getattr(method, "_stopping_tasks", ()))
         tasks.discard(caller)
         tasks.discard(asyncio.current_task())
         for task in tasks:
@@ -2342,13 +2621,14 @@ class Modules:
 
     def unregister_commands(self, instance: Module, purpose: str):
         self._tables_dirty = True
+
+        def owned(handler):
+            while isinstance(handler, partial):
+                handler = handler.func
+            return getattr(handler, "__self__", None) is instance
+
         for name, handlers in list(self._command_handlers.items()):
-            remaining = [
-                handler
-                for handler in handlers
-                if handler.__self__.__class__.__name__
-                != instance.__class__.__name__
-            ]
+            remaining = [handler for handler in handlers if not owned(handler)]
             if remaining:
                 self._command_handlers[name] = remaining
                 self.commands[name] = remaining[-1]
@@ -2367,8 +2647,14 @@ class Modules:
 
     def unregister_watchers(self, instance: Module, purpose: str):
         self._tables_dirty = True
+
+        def owned(handler):
+            while isinstance(handler, partial):
+                handler = handler.func
+            return getattr(handler, "__self__", None) is instance
+
         for _watcher in self.watchers.copy():
-            if _watcher.__self__.__class__.__name__ == instance.__class__.__name__:
+            if owned(_watcher):
                 logger.debug(
                     "Removing watcher %s of module %s for %s",
                     _watcher,
@@ -2379,8 +2665,14 @@ class Modules:
 
     def unregister_raw_handlers(self, instance: Module, purpose: str):
         """Unregister event handlers for a module"""
+
+        def owned(handler):
+            while isinstance(handler, partial):
+                handler = handler.func
+            return getattr(handler, "__self__", None) is instance
+
         for handler in self.client.dispatcher.raw_handlers.copy():
-            if handler.__self__.__class__.__name__ == instance.__class__.__name__:
+            if owned(handler):
                 self.client.dispatcher.raw_handlers.remove(handler)
                 logger.debug(
                     "Unregistered raw handler of module %s for %s. ID: %s",

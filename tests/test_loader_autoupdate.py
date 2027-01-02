@@ -1496,11 +1496,13 @@ class ReloadCoreBehaviorTest(unittest.IsolatedAsyncioTestCase):
                 lambda client: SimpleNamespace(client=client),
             ),
             patch.object(loader_module.asyncio, "ensure_future", side_effect=track),
+            patch.object(loader_module.logger, "exception") as log_exc,
         ):
-            with self.assertRaisesRegex(RuntimeError, "later core mod failed"):
-                await old_loader.reload_core()
+            count = await old_loader.reload_core()
             await asyncio.gather(*scheduled)
 
+        self.assertEqual(count, 1)
+        log_exc.assert_called_once()
         self.assertTrue(new_loader._skip_update_modules)
         self.assertEqual(download_calls, [])
         updater.full_restart_complete.assert_not_awaited()

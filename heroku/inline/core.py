@@ -195,6 +195,7 @@ class InlineManager(
 
         self._bot_update_handlers: dict[str, tuple[str, typing.Callable]] = {}
         self._bot_handler_refs: dict[str, tuple[typing.Callable, object]] = {}
+        self._bot_handlers_attached: bool = False
 
     async def _cleaner(self):
         """Cleans outdated inline units"""
@@ -245,6 +246,8 @@ class InlineManager(
             self._bot_update_handlers.items()
         ):
             self._attach_custom_handler(handler_id, update_type, handler)
+
+        self._bot_handlers_attached = True
 
     def _cleanup_stale_bot_sessions(self, bot_uid: str):
         prefix = f"heroku-{self._me}-bot-"
@@ -383,7 +386,8 @@ class InlineManager(
             if self._bot_client:
                 await self._stop()
 
-            self.init_complete = True
+            self.init_complete = False
+            self._bot_handlers_attached = False
 
             bot_uid = self._token.split(":", 1)[0]
             self._cleanup_stale_bot_sessions(bot_uid)
@@ -415,6 +419,7 @@ class InlineManager(
                     await self._bot_client.start(bot_token=self._token)
                 self._bot = TelethonBot(self._bot_client, self._client)
                 self._register_builtin_handlers()
+                self._bot_handlers_attached = True
                 bot_me = await self._bot_client.get_me()
                 if already_started and bot_me is None:
                     await self._bot_client.start(bot_token=self._token)
@@ -453,6 +458,7 @@ class InlineManager(
                 AuthKeyUnregisteredError,
             ):
                 logger.critical("Token expired, revoking...")
+                self._bot_handlers_attached = False
                 return await self._dp_revoke_token(False)
             except FloodWaitError as e:
                 logger.error(
@@ -461,6 +467,7 @@ class InlineManager(
                     e.seconds,
                 )
                 self.init_complete = False
+                self._bot_handlers_attached = False
                 return False
             except sqlite3.OperationalError:
                 logger.critical(
@@ -468,6 +475,7 @@ class InlineManager(
                     exc_info=True,
                 )
                 self.init_complete = False
+                self._bot_handlers_attached = False
                 return False
 
             if self._db.get("heroku.inline", "needs_inline_setup", False):
@@ -481,6 +489,8 @@ class InlineManager(
             result = await self._ping_bot(after_break)
             if result is not True:
                 return result
+
+            self.init_complete = True
 
             prev_post_init = getattr(self, "_post_init_task", None)
             self._post_init_task = None
@@ -641,6 +651,10 @@ class InlineManager(
             self._cleaner_task = None
 
         self.init_complete = False
+        self._bot_handlers_attached = False
+        handler_refs = getattr(self, "_bot_handler_refs", None)
+        if isinstance(handler_refs, dict):
+            handler_refs.clear()
         self._bot = None
         self.bot_id = None
         self.bot_username = None
@@ -717,7 +731,11 @@ class InlineManager(
             update_type,
         )
 
-        if self.init_complete and self._bot_client:
+        handlers_attached = getattr(self, "_bot_handlers_attached", None)
+        if self._bot_client and (
+            handlers_attached is True
+            or (handlers_attached is None and self.init_complete)
+        ):
             self._attach_custom_handler(handler_id, update_type, handler)
 
     def unregister_bot_update_handler(self, handler_id: str):

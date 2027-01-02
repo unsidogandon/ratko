@@ -143,12 +143,25 @@ class LoaderMod(loader.Module):
         if self.config["MODULES_REPO"].rstrip("/") == LEGACY_MODULES_REPO:
             self.config["MODULES_REPO"] = DEFAULT_MODULES_REPO
 
-        while not (settings := self.lookup("settings")):
-            await asyncio.sleep(0.5)
+        settings = self.lookup("settings")
+        if not settings and not getattr(self, "_skip_update_modules", False):
+            deadline = time.monotonic() + 5.0
+            while not (settings := self.lookup("settings")):
+                if time.monotonic() >= deadline:
+                    logger.warning(
+                        "Settings module unavailable during LoaderMod.client_ready"
+                    )
+                    break
+                await asyncio.sleep(0.1)
 
         self._storage = RemoteStorage(self._client)
 
-        self.allmodules.add_aliases(settings.get("aliases", {}))
+        if settings:
+            self.allmodules.add_aliases(settings.get("aliases", {}))
+        else:
+            self.allmodules.add_aliases(
+                self._db.get("CoreMod", "aliases", {}) or {}
+            )
 
         main.heroku.ready.set()
 
@@ -195,6 +208,12 @@ class LoaderMod(loader.Module):
 
         active_url_owners: dict[str, str] = {}
         for module in self.allmodules.modules:
+            if (
+                getattr(module, "_unloading", False) is True
+                or not getattr(module, "_ratko_ready", True)
+                or getattr(module, "_ratko_suspended", False) is True
+            ):
+                continue
             cls_name = module.__class__.__name__
             raw_origin = getattr(module, "__origin__", None)
             origin = raw_origin.strip() if isinstance(raw_origin, str) else ""
@@ -672,6 +691,24 @@ class LoaderMod(loader.Module):
             )
 
             if not installed:
+                if boot_update and resolved_name:
+                    getter = getattr(self, "get", None)
+                    current_loaded = (
+                        getter("loaded_modules", None)
+                        if callable(getter) and getattr(self, "_db", None) is not None
+                        else None
+                    )
+                    if isinstance(current_loaded, dict):
+                        db_url = current_loaded.get(resolved_name)
+                        if not isinstance(db_url, str) or db_url.strip() not in {
+                            module_name,
+                            url,
+                        }:
+                            logger.debug(
+                                "Skipping boot reload of %s: DB entry changed during installation",
+                                resolved_name,
+                            )
+                            return MODULE_LOADING_SUCCESS
                 raise ModuleInstallError(f"Module {module_name} was not installed")
 
             return MODULE_LOADING_SUCCESS
@@ -907,6 +944,35 @@ class LoaderMod(loader.Module):
         _requires_can_force_retry: bool = False,
     ) -> bool:
         module_label = name or origin
+        is_blob_link = bool(blob_link)
+
+        def _boot_update_still_in_db() -> bool:
+            if not boot_update:
+                return True
+            getter = getattr(self, "get", None)
+            if not callable(getter) or getattr(self, "_db", None) is None:
+                return True
+            current_loaded = getter("loaded_modules", None)
+            if not isinstance(current_loaded, dict):
+                return True
+            expected_urls = (
+                {origin.strip()}
+                if isinstance(origin, str) and origin.strip()
+                else set()
+            )
+            if is_blob_link and isinstance(origin, str) and origin.strip():
+                expected_urls.add(origin.strip().replace("/raw/", "/blob/"))
+            if name:
+                db_url = current_loaded.get(name)
+                return isinstance(db_url, str) and (
+                    not expected_urls or db_url.strip() in expected_urls
+                )
+            if expected_urls:
+                return any(
+                    isinstance(val, str) and val.strip() in expected_urls
+                    for val in current_loaded.values()
+                )
+            return True
 
         if (
             any(line.replace(" ", "") == "#scope:ffmpeg" for line in doc.splitlines())
@@ -987,6 +1053,13 @@ class LoaderMod(loader.Module):
 
                 importlib.invalidate_caches()
 
+                if not _boot_update_still_in_db():
+                    logger.debug(
+                        "Skipping boot reload of %s: DB entry removed during pip install",
+                        module_label,
+                    )
+                    return False
+
                 kwargs = utils.get_kwargs()
                 kwargs["did_requires"] = True
                 kwargs["_requires_can_force_retry"] = True
@@ -1023,20 +1096,42 @@ class LoaderMod(loader.Module):
 
                 importlib.invalidate_caches()
 
+                if not _boot_update_still_in_db():
+                    logger.debug(
+                        "Skipping boot reload of %s: DB entry removed during package install",
+                        module_label,
+                    )
+                    return False
+
                 kwargs = utils.get_kwargs()
                 kwargs["did_packages"] = True
 
                 return await self.load_module(**kwargs)
 
+        if not _boot_update_still_in_db():
+            logger.debug(
+                "Skipping boot reload of %s: DB entry removed before registration",
+                module_label,
+            )
+            return False
+
         blob_link = self.strings["blob_link"] if blob_link else ""
 
-        if name is None:
-            uid = self._get_module_uid(doc)
+        class_uid = self._get_module_uid(doc)
+        tg_id = getattr(getattr(self, "_client", None), "tg_id", None)
+        if tg_id is None:
+            tg_id = getattr(
+                getattr(getattr(self, "allmodules", None), "client", None),
+                "tg_id",
+                None,
+            )
+        if (isinstance(tg_id, int) and not isinstance(tg_id, bool)) or (
+            isinstance(tg_id, str) and tg_id
+        ):
+            suffix = f"_{tg_id}"
+            uid = class_uid if class_uid.endswith(suffix) else f"{class_uid}{suffix}"
         else:
-            if name.startswith(self.config["MODULES_REPO"]):
-                name = name.split("/")[-1].split(".py")[0]
-
-            uid = name.replace("%", "%%").replace(".", "%d")
+            uid = class_uid
 
         module_name = f"heroku.modules.{uid}"
 
@@ -1173,6 +1268,13 @@ class LoaderMod(loader.Module):
 
                 importlib.invalidate_caches()
 
+                if not _boot_update_still_in_db():
+                    logger.debug(
+                        "Skipping boot reload of %s: DB entry removed during dependency retry",
+                        module_label,
+                    )
+                    return False
+
                 kwargs = utils.get_kwargs()
                 if retry_declared:
                     kwargs["did_requires"] = True
@@ -1280,6 +1382,16 @@ class LoaderMod(loader.Module):
                 finally:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+
+                if (
+                    getattr(instance, "_unloading", False) is True
+                    or instance not in self.allmodules.modules
+                ):
+                    logger.info(
+                        "Module %s was unloaded during initialization; aborting installation",
+                        module_label,
+                    )
+                    return False
 
                 if save_fs:
                     self.allmodules.save_module_fs(instance)
@@ -1884,14 +1996,8 @@ class LoaderMod(loader.Module):
         ]
 
     def _is_core_module(self, module) -> bool:
-        module_name = getattr(module.__class__, "__module__", "")
-        if not module_name.startswith("heroku.modules."):
-            return False
-
-        module_file = module_name.rsplit(".", 1)[-1]
-        return os.path.isfile(
-            os.path.join(utils.get_base_dir(), "modules", f"{module_file}.py")
-        )
+        origin = getattr(module, "__origin__", "")
+        return isinstance(origin, str) and origin.startswith("<core")
 
     async def _inline__unload_suggested(
         self,
@@ -1902,9 +2008,28 @@ class LoaderMod(loader.Module):
         await call.edit(await self.unload_module(module, force=force))
 
     async def unload_module(self, module: str, force: bool = False) -> str:
-        instance = self.lookup(module)
+        target_lower = module.lower()
+        loaded_modules = getattr(self.allmodules, "modules", ()) or ()
+        matching_external = next(
+            (
+                mod
+                for mod in loaded_modules
+                if not self._is_core_module(mod)
+                and target_lower
+                in (
+                    str(getattr(mod, "name", "") or "").lower(),
+                    mod.__class__.__name__.lower(),
+                )
+            ),
+            None,
+        )
+        instance = matching_external or self.lookup(module)
 
-        if instance and self._is_core_module(instance):
+        if (
+            instance
+            and self._is_core_module(instance)
+            and not getattr(self.allmodules, "_remove_core_protection", False)
+        ):
             return self.strings["unload_core"].format(module)
 
         if instance and issubclass(instance.__class__, loader.Library):
@@ -2294,14 +2419,18 @@ class LoaderMod(loader.Module):
             self._db.set(loader.__name__, "secure_boot", True)
             set_secure_boot = True
 
+        original_origins: list[tuple[object, str]] = []
         if not self._db.get(main.__name__, "remove_core_protection", False):
-            for module in self.allmodules.modules:
-                if module.__origin__.startswith("<core"):
+            for module in list(self.allmodules.modules):
+                origin = getattr(module, "__origin__", "")
+                if isinstance(origin, str) and origin.startswith("<core"):
+                    original_origins.append((module, origin))
                     module.__origin__ = "<reload-core>"
 
         ready_event = asyncio.Event()
         self.allmodules._ready_event = ready_event
         new_loader_instance = None
+        initialized = 0
         try:
             loaded = await self.allmodules.register_all(no_external=True)
             for instance in loaded:
@@ -2311,13 +2440,37 @@ class LoaderMod(loader.Module):
                 ):
                     instance._skip_update_modules = True
                     new_loader_instance = instance
-                self.allmodules.send_config_one(instance)
-                await self.allmodules.send_ready_one(
-                    instance,
-                    no_self_unload=False,
-                    from_dlmod=False,
-                )
+                try:
+                    self.allmodules.send_config_one(instance)
+                except Exception:
+                    logger.exception(
+                        "Failed to configure reloaded core module %s", instance
+                    )
+                    if instance in self.allmodules.modules:
+                        self.allmodules.modules.remove(instance)
+                    if hasattr(self.allmodules, "_lookup_cache"):
+                        del self.allmodules._lookup_cache
+                    with contextlib.suppress(Exception):
+                        await self.allmodules._shutdown_module(
+                            instance, "failed core reload"
+                        )
+                    continue
+                try:
+                    await self.allmodules.send_ready_one(
+                        instance,
+                        no_self_unload=False,
+                        from_dlmod=False,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to initialize reloaded core module %s", instance
+                    )
+                    continue
+                initialized += 1
         finally:
+            for module, orig_origin in original_origins:
+                if getattr(module, "__origin__", None) == "<reload-core>":
+                    module.__origin__ = orig_origin
             if set_secure_boot:
                 self._db.set(loader.__name__, "secure_boot", False)
             ready_event.set()
@@ -2333,7 +2486,7 @@ class LoaderMod(loader.Module):
                 if set_secure_boot:
                     new_loader_instance._secure_boot = True
 
-        return len(loaded)
+        return initialized
 
     @loader.command()
     async def mlcmd(self, message: Message):
